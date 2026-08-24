@@ -275,6 +275,12 @@ final class Bridge: ObservableObject {
             if case .noCredential(let s) = f, s == errSecUserCanceled {
                 fetchLimits = false
             }
+            // A rejected token is a token we should stop reusing. The cache in
+            // Limits is keyed on the credential's own expiry, and a re-login
+            // in Claude Code rotates the token long before that date arrives.
+            if case .http(let code, _) = f, code == 401 || code == 403 {
+                Limits.invalidate()
+            }
             if case .http(let code, let retryAfter) = f, code == 429 {
                 backoff = min(max(backoff * 2, Self.initialBackoff), Self.maxBackoff)
                 blockedUntil = Date().addingTimeInterval(max(retryAfter ?? 0, backoff))

@@ -727,13 +727,33 @@ static bool iniciar_wifi(void)
  * muda, e o proprio macOS mantem o endereco atualizado quando o DHCP troca. */
 static bool resolver_host(void)
 {
+    /* Onde comecar a olhar quando vem mais de uma resposta.
+     *
+     * O Mac publica TRES instancias de `_wisp._tcp`: o servico de verdade e
+     * dois proxies de nome (`wisp.local` e o hostname legado). Pegar sempre a
+     * primeira com endereco parece inofensivo e nao e: se ela trouxer um
+     * endereco que nao serve mais, insistir nela a cada rodada nunca chega nas
+     * outras, e a placa fica presa numa resposta ruim tendo a boa na mesma
+     * lista. Girar o ponto de partida custa um inteiro e faz com que toda
+     * resposta seja experimentada. Invisivel quando tudo esta bem: com o
+     * bridge no ar isto roda uma vez e nao volta. */
+    static unsigned rodada = 0;
+
     mdns_result_t *r = NULL;
     if (mdns_query_ptr("_wisp", "_tcp", 3000, 4, &r) == ESP_OK && r) {
+        int n = 0;
         for (mdns_result_t *it = r; it; it = it->next) {
-            if (it->addr) {
+            if (it->addr) n++;
+        }
+        if (n > 0) {
+            int alvo = (int) (rodada++ % (unsigned) n), i = 0;
+            for (mdns_result_t *it = r; it; it = it->next) {
+                if (!it->addr) continue;
+                if (i++ != alvo) continue;
                 esp_ip4_addr_t a = it->addr->addr.u_addr.ip4;
                 snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&a));
-                ESP_LOGI(TAG, "bridge achado pelo servico mDNS -> %s", s_ip);
+                ESP_LOGI(TAG, "bridge achado pelo servico mDNS -> %s (%d de %d)",
+                         s_ip, alvo + 1, n);
                 mdns_query_results_free(r);
                 return true;
             }
@@ -943,16 +963,39 @@ static void tarefa_rede(void *arg)
                 s_dados.battery_charging = s_bat_carregando;
                 ui_update(&s_dados);
             }
-        } else if (++falhas == 5) {
+        } else if (++falhas >= 5) {
             /* Cinco erros seguidos: o bridge caiu ou o IP mudou.
-             * Zera o IP para forçar nova resolução mDNS na volta. */
-            ESP_LOGW(TAG, "bridge inacessível (%s, status %d)", esp_err_to_name(r), status);
-            s_ip[0] = '\0';
+             * Zera o IP para forçar nova resolução mDNS na volta.
+             *
+             * O `>=` e o zerar de `falhas` consertam uma armadilha que só
+             * aparece depois de uma viagem — levar o Mac para casa e voltar.
+             * Com `== 5` este ramo disparava UMA vez na vida da task: se a
+             * resolução seguinte devolvesse um endereço que não serve mais (o
+             * Mac voltou noutro IP do DHCP, ou o anúncio velho ainda estava no
+             * ar quando a placa perguntou), `falhas` seguia para 6, 7, 8… e
+             * nunca mais batia em 5. O `s_ip` ruim ficava soldado, nenhuma
+             * resolução nova era tentada, e `ui_update` nunca mais era chamado:
+             * a tela congelava no último texto pintado — "bridge not found" —
+             * e só voltava com reboot.
+             *
+             * MEDIDO assim: bridge de pé há 19h, placa respondendo ping na
+             * mesma rede, mDNS do Mac anunciando certo há 20 minutos, e o
+             * bridge sem receber UMA consulta da placa em 16,7 horas. */
+            ESP_LOGW(TAG, "bridge inacessível em %s (%s, status %d) — resolvendo de novo",
+                     s_ip, esp_err_to_name(r), status);
             wisp_data_t off = {.session_count = 1, .limits_age_s = -1};
             off.sessions[0].state = WISP_OFFLINE;
+            /* O ENDEREÇO na tela, não só "offline".
+             *
+             * É o que separa "o Mac não está na rede" de "a placa está
+             * teimando num IP que não é mais dele" — as duas ficavam iguais
+             * aqui, e essa é a diferença entre esperar e reiniciar. Sem serial
+             * ligado, a tela é o único log que existe. */
             snprintf(off.sessions[0].detail, sizeof(off.sessions[0].detail),
-                     "bridge offline");
+                     "no bridge at %s", s_ip);
             ui_update(&off);
+            falhas = 0;
+            s_ip[0] = '\0';
         }
 
         /* A RAM interna é o recurso disputado entre a pilha WiFi e o buffer

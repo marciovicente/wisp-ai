@@ -60,7 +60,7 @@ this table is that none of these announce themselves.
 | Rotation ignores `lv_display_set_rotation()` | LVGL needs DIRECT/FULL render mode and we run PARTIAL | rotate in the panel via MADCTL, and rotate touch with it |
 | `swap_xy` returns `ESP_ERR_NOT_SUPPORTED` | you are on `esp_lcd_sh8601` | use `esp_lcd_co5300`; it implements mirror and swap_xy, and the S3 init table works byte for byte |
 | Serial goes silent after a flash | after `hard_reset` the USB device **re-enumerates**: the old `/dev/cu.usbmodem*` node is gone (`OSError: Device not configured`) | wait ~3s, re-glob the path, reopen with retry |
-| Serial silent and esptool cannot connect | do not toggle DTR/RTS to force a reset — on native USB-JTAG those lines drive reset and boot mode, and it leaves the port mute | unplug and replug the USB-C cable; **this board has no reset button**, the cable is the reset |
+| Serial silent and esptool cannot connect | do not toggle DTR/RTS to force a reset — on native USB-JTAG those lines drive reset and boot mode, and it leaves the port mute | unplug and replug the USB-C cable. **This board has no reset button** — but if a battery is fitted, the cable is NOT the reset either: unplugging USB only re-enumerates the USB device, the MCU keeps running on the cell. To actually restart it you need `esptool ... --after hard_reset`, or the firmware's own reboot |
 | esptool still refuses | board not in download mode | unplug, hold **BOOT**, plug in, release |
 | A button does nothing | on the C6 the KEY is **GPIO10**, not GPIO18 — every source including Waveshare's example config says 18, and there is no button there. The middle button is the PWR: not a GPIO at all, it arrives as an interrupt bit in the AXP2101 | find pins by measuring: every free pin as input with pull-up, log which one drops. Careful — "the button does nothing" is also what a brightness request at the limit produces |
 | Board associates to WiFi then drops, stuck at "connecting" | could be the password, a missing SSID, a 5GHz-only network, or a post-association failure — all identical on screen | read the disconnect `reason` in the log: 15/204 password, 201 no AP, 205 connection fail |
@@ -98,5 +98,8 @@ this table is that none of these announce themselves.
 
 State what you actually checked. Compiling for a target is not the same as
 running on it, and the difference matters here: at the time of writing, the C6
-path is verified on hardware and **the S3 path is verified by compilation
-only** — there is no S3 board on this bench.
+path is verified on hardware, and since 2026-08-25 **the S3 path is verified on
+hardware too**: the bench S3 (identified by PSRAM being present at all)
+ran an `idf.py app-flash` of a `main.c` change and was confirmed talking to the
+bridge again. Note the S3 carries a battery, so see the reset row above before
+assuming a power-cycle happened.

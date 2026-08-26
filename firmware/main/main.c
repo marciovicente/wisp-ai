@@ -725,6 +725,24 @@ static bool iniciar_wifi(void)
  * Quando ele virou "-7", o nome "Marcios-MacBook-Pro-6.local" gravado aqui
  * simplesmente deixou de existir e a placa ficou orfa. O nome do SERVICO nao
  * muda, e o proprio macOS mantem o endereco atualizado quando o DHCP troca. */
+/* O primeiro endereco IPv4 de uma resposta mDNS, ou NULL se so houver IPv6.
+ *
+ * `it->addr` e uma LISTA, e ela pode comecar por IPv6. Ler `u_addr.ip4` sem
+ * olhar o `type` imprime os quatro primeiros bytes do IPv6 como se fossem um
+ * IPv4: foi assim que o bridge virou "40.4.1.76" (o prefixo 2804:14c:... da
+ * operadora) e a placa passou a bater num endereco que nao existe — WiFi
+ * associado, IP obtido, e a tela em "connecting" para sempre.
+ *
+ * Nao ha o que escolher entre v4 e v6 aqui: o resto do caminho (s_ip, a URL
+ * do HTTP client) e IPv4. */
+static const esp_ip4_addr_t *primeiro_ipv4(const mdns_result_t *it)
+{
+    for (const mdns_ip_addr_t *a = it->addr; a; a = a->next) {
+        if (a->addr.type == ESP_IPADDR_TYPE_V4) return &a->addr.u_addr.ip4;
+    }
+    return NULL;
+}
+
 static bool resolver_host(void)
 {
     /* Onde comecar a olhar quando vem mais de uma resposta.
@@ -743,15 +761,15 @@ static bool resolver_host(void)
     if (mdns_query_ptr("_wisp", "_tcp", 3000, 4, &r) == ESP_OK && r) {
         int n = 0;
         for (mdns_result_t *it = r; it; it = it->next) {
-            if (it->addr) n++;
+            if (primeiro_ipv4(it)) n++;
         }
         if (n > 0) {
             int alvo = (int) (rodada++ % (unsigned) n), i = 0;
             for (mdns_result_t *it = r; it; it = it->next) {
-                if (!it->addr) continue;
+                const esp_ip4_addr_t *a = primeiro_ipv4(it);
+                if (!a) continue;
                 if (i++ != alvo) continue;
-                esp_ip4_addr_t a = it->addr->addr.u_addr.ip4;
-                snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&a));
+                snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(a));
                 ESP_LOGI(TAG, "bridge achado pelo servico mDNS -> %s (%d de %d)",
                          s_ip, alvo + 1, n);
                 mdns_query_results_free(r);

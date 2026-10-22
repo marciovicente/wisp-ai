@@ -22,6 +22,11 @@ CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 # Pushing the network buffers into PSRAM gives internal back to the display.
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 
+# PSRAM disables the shared config's dynamic TX buffers. Without an explicit
+# static count, IDF silently reserves 16 x ~1.6KB of internal DMA RAM. Eight
+# buffers match the shared TX budget and leave room for display/network bursts.
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
+
 # —— Onde moram os objetos do LVGL ——
 #
 # Com LV_USE_CLIB_MALLOC, cada objeto do LVGL sai do malloc comum, e o padrao
@@ -35,12 +40,12 @@ CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 # pdFAIL em silencio, entao a placa ficava em "connecting" para sempre e parecia
 # problema de WiFi.
 #
-# 512 bytes deixa as alocacoes miudas na interna e manda a arvore de objetos
-# para a PSRAM, que e onde ha 6,5MB sobrando. Nao vale para a C6: la nao existe
-# PSRAM e a opcao nem existe no Kconfig.
-CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
+# 128 bytes manda tambem os objetos e descritores pequenos do LVGL para a
+# PSRAM. Com 512, a navegacao e quatro sessoes ainda esgotavam o heap DMA,
+# mesmo com o buffer reduzido a duas linhas. A C6 nao tem esta opcao.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=128
 
-# TRIED AND REVERTED: touching SPIRAM_MALLOC_RESERVE_INTERNAL /
+# HISTORICAL (with the 50-line display buffer): touching SPIRAM_MALLOC_RESERVE_INTERNAL /
 # ALWAYSINTERNAL made it worse (free internal at boot dropped from 26KB to
 # 7.7KB). The cause was not allocation policy: SPI allocates a bounce buffer
 # the SIZE OF THE FLUSH whenever the area's length is not cache-aligned. With

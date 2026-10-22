@@ -23,9 +23,9 @@ let panelJSON = """
   "board_ip": "192.168.0.31", "board_age_s": 1,
   "board_bat": 62, "board_bat_chg": false, "tasks_done": 37,
   "sessions": [
-    {"st":"tool",    "dt":"Bash",         "pj":"wisp-ai",   "md":"opus-5",  "age":2},
-    {"st":"asking",  "dt":"Auth method",  "pj":"storefront","md":"opus-5",  "age":14},
-    {"st":"working", "dt":"thinking",     "pj":"api",       "md":"sonnet-5","age":5}
+    {"id":"claude:one", "pr":"claude", "st":"tool", "dt":"Bash", "pj":"wisp-ai", "md":"opus-5", "age":2},
+    {"id":"codex:two", "pr":"codex", "st":"asking", "dt":"Auth method", "pj":"storefront", "md":"codex", "age":14},
+    {"id":"codex:three", "pr":"codex", "st":"working", "dt":"thinking", "pj":"api", "md":"codex", "age":5}
   ],
   "limits": [
     {"l":"Session 5h",   "p":41, "r":"3h", "s":"normal",  "a":true},
@@ -33,6 +33,15 @@ let panelJSON = """
     {"l":"Weekly Opus",  "p":22, "r":"4d", "s":"normal",  "a":false}
   ],
   "limits_age_s": 48, "peak": 68,
+  "providers": [
+    {"provider":"claude", "name":"Claude", "age_s":48, "source":"live", "error":"", "peak":68,
+     "limits":[
+       {"l":"Session 5h", "p":41, "r":"3h", "s":"normal", "a":true},
+       {"l":"Weekly", "p":68, "r":"4d", "s":"normal", "a":false}
+     ]},
+    {"provider":"codex", "name":"Codex", "age_s":90, "source":"live", "error":"", "peak":24,
+     "limits":[{"l":"7d", "p":24, "r":"5d", "s":"normal", "a":true}]}
+  ],
   "usage": {"requests": 1841, "input": 92130, "output": 664200, "cache_read": 18400000},
   "open_network": false,
   "windows": {
@@ -67,7 +76,10 @@ MainActor.assumeIsolated {
     Sprites.folder = URL(fileURLWithPath: "firmware")
     Sprites.chosen = "assets"
 
+    ProviderArtwork.folder = URL(fileURLWithPath: "mac/Resources/providers")
     let bridge = Bridge.fixture(panelJSON)
+    write(MenuBarUsage(bridge: bridge).padding(.horizontal, 12).padding(.vertical, 6)
+            .foregroundStyle(.black).background(Color.white), "menubar", scale: 3, opaque: true)
 
     // The panel, on the material background the menu bar gives it — rendered
     // opaque, because a transparent PNG of a popover reads as a floating

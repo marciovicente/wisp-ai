@@ -12,8 +12,16 @@ struct Session: Decodable, Identifiable {
     let pj: String      // project
     let md: String      // model
     let age: Int        // seconds since the last event
+    let pr: String?
+    let sessionID: String?
 
-    var id: String { "\(pj)|\(st)|\(dt)|\(age)" }
+    enum CodingKeys: String, CodingKey {
+        case st, dt, pj, md, age, pr
+        case sessionID = "id"
+    }
+
+    var id: String { sessionID ?? "\(pj)|\(st)|\(dt)|\(age)" }
+    var providerName: String { pr == "codex" ? "Codex" : "Claude" }
 
     /// Dot colour. Same semantics as the mascot on the board.
     var colour: String {
@@ -28,6 +36,21 @@ struct Session: Decodable, Identifiable {
     }
 }
 
+struct ProviderLimits: Decodable, Identifiable {
+    let provider: String
+    let name: String
+    let limits: [Limit]
+    let age_s: Int
+    let source: String
+    let error: String
+    let peak: Int
+
+    var id: String { provider }
+    var trustworthy: Bool {
+        error.isEmpty && age_s >= 0 && age_s < (source == "live" ? 1800 : 300)
+    }
+}
+
 struct Limit: Decodable, Identifiable {
     let l: String       // label
     let p: Int          // percentage
@@ -37,8 +60,14 @@ struct Limit: Decodable, Identifiable {
     /// The window already rolled over, so `p` describes a period that no
     /// longer exists. Optional so an older bridge still decodes.
     let x: Bool?
+    let limitID: String?
 
-    var id: String { l }
+    enum CodingKeys: String, CodingKey {
+        case l, p, r, s, a, x
+        case limitID = "id"
+    }
+
+    var id: String { limitID ?? l }
     var expired: Bool { x == true }
 }
 
@@ -86,6 +115,8 @@ struct AppState: Decodable {
     /// "live" = the app read it from Anthropic; "cache" = Claude Code's
     /// on-disk copy. Optional so an older bridge still decodes.
     let limits_source: String?
+    let providers: [ProviderLimits]?
+    let limits_provider: String?
     let peak: Int              // -1 = unavailable
     let usage: Usage
     /// true = the bridge answers anyone on the local network. It exists only

@@ -15,11 +15,13 @@
 #include <stdio.h>
 #include <math.h>
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "lvgl.h"
 #include "bsp/esp-bsp.h"
 #include "esp_mmap_assets.h"
 #include "esp_lv_decoder.h"
 #include "ui.h"
+#include "provider_icons.h"
 
 static const char *TAG = "ui";
 
@@ -200,6 +202,7 @@ typedef struct {
     lv_obj_t *tela, *braco[2];       /* carcaca de computador */
     lv_obj_t *moldura, *luz, *scan[2], *topo;  /* profundidade */
     lv_obj_t *foto;          /* mascote de imagem; NULL = desenhado */
+    lv_obj_t *provider_badge;
     int16_t p_boca, p_esc;   /* guardas do rosto: estado e escala */
     /* Pontos da sobrancelha. lv_line guarda o PONTEIRO, nao copia — se este
      * array sair de escopo, o LVGL desenha lixo. Por isso vive aqui. */
@@ -211,6 +214,7 @@ typedef struct {
     uint32_t prox_piscada, inicio_piscada;
     int16_t  d;                          /* diâmetro atual do corpo */
     char    ult_detalhe[40], ult_projeto[28];
+    char    ult_provider[8];
 } mascote_t;
 
 static mascote_t g_m[WISP_MAX_SESSIONS];
@@ -246,7 +250,42 @@ static lv_obj_t *g_bar[MAX_BARRAS], *g_bar_reset[MAX_BARRAS];
 static lv_obj_t *g_bar_ritmo[MAX_BARRAS];   /* veu de ritmo medio sobre a barra */
 static lv_obj_t *g_bar_marca[MAX_BARRAS];   /* par de tiques na ponta do veu */
 static lv_obj_t *g_card[MAX_BARRAS];
-static lv_obj_t *g_frescor;
+static lv_obj_t *g_frescor, *g_titulo_limites;
+static lv_font_t g_fonte_tag;
+/* Reutiliza os mesmos widgets nas duas paginas: o C6 nao tem PSRAM. */
+static wisp_limit_t (*g_limites)[MAX_BARRAS];
+static int g_qtd_limites[2], g_idade_limites[2] = {-1, -1};
+static bool g_limites_extras;
+static void atualizar_limites(void);
+
+static void gesto_limites(lv_event_t *ev)
+{
+    /* Mede o arrasto completo, sem depender da velocidade minima do gesto
+     * LVGL ou do objeto que capturou o toque dentro do tileview. */
+    static lv_point_t inicio;
+    static bool no_painel;
+    lv_indev_t *indev = lv_event_get_current_target(ev);
+    lv_event_code_t code = lv_event_get_code(ev);
+    if (code == LV_EVENT_PRESSED) {
+        no_painel = lv_tileview_get_tile_active(g_tv) == g_tile_painel;
+        lv_indev_get_point(indev, &inicio);
+        return;
+    }
+    if (code != LV_EVENT_RELEASED || !no_painel) return;
+    no_painel = false;
+    if (lv_tileview_get_tile_active(g_tv) != g_tile_painel) return;
+    lv_point_t fim;
+    lv_indev_get_point(indev, &fim);
+    int dx = fim.x - inicio.x, dy = fim.y - inicio.y;
+    if (LV_ABS(dy) < 45 || LV_ABS(dy) <= LV_ABS(dx) * 2) return;
+    bool extras = g_limites_extras;
+    if (dy > 0 && g_qtd_limites[1] > 0) extras = true;
+    else if (dy < 0) extras = false;
+    if (extras == g_limites_extras) return;
+    g_limites_extras = extras;
+    atualizar_limites(); /* callback ja roda com o mutex do LVGL */
+    ESP_LOGI(TAG, "limits page: %s", extras ? "extra" : "main");
+}
 
 /* —— medidas do painel de limites ——
  * Cada limite e um cartao: porcentagem grande a esquerda, pilula com o nome a
@@ -422,8 +461,8 @@ static void aplicar_layout(int total)
          * boca somem junto com o corpo por serem filhos; a chama nao,
          * e ficaria pairando sozinha sobre o relogio. */
         lv_obj_t *objs[] = {m->corpo, m->wisp, m->detail, m->project,
-                            m->chama, m->foto, m->braco[0], m->braco[1]};
-        for (size_t k = 0; k < 8; k++) {
+                            m->chama, m->foto, m->braco[0], m->braco[1], m->provider_badge};
+        for (size_t k = 0; k < sizeof(objs) / sizeof(objs[0]); k++) {
             if (!objs[k]) continue;
             if (ativo) lv_obj_remove_flag(objs[k], LV_OBJ_FLAG_HIDDEN);
             else       lv_obj_add_flag(objs[k], LV_OBJ_FLAG_HIDDEN);
@@ -431,6 +470,8 @@ static void aplicar_layout(int total)
         if (!ativo) continue;
 
         vaga_t v; vaga_de(total, i, &v);
+        lv_obj_align(m->provider_badge, LV_ALIGN_CENTER,
+                     v.x + v.d / 3, v.y + v.d / 3);
         /* Com foto, o boneco desenhado inteiro sai de cena. Deixar os dois
          * visiveis nao daria um hibrido, daria olhos flutuando sobre a
          * imagem. */
@@ -866,6 +907,7 @@ static void posicionar_ritmo(lv_obj_t *veu, lv_obj_t *marca, int pct)
 static void criar_painel(lv_obj_t *pai)
 {
     lv_obj_t *titulo = lv_label_create(pai);
+    g_titulo_limites = titulo;
     lv_label_set_text(titulo, "USAGE LIMITS");
     lv_obj_set_style_text_font(titulo, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(titulo, lv_color_make(150, 158, 172), 0);
@@ -902,7 +944,7 @@ static void criar_painel(lv_obj_t *pai)
          * raio. Um container separado daria o mesmo desenho e um objeto a mais
          * por cartao — e objeto a mais aqui e area a mais para redesenhar. */
         g_bar_rotulo[i] = lv_label_create(card);
-        lv_obj_set_style_text_font(g_bar_rotulo[i], &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_font(g_bar_rotulo[i], &g_fonte_tag, 0);
         lv_obj_set_style_text_color(g_bar_rotulo[i], lv_color_make(228, 232, 240), 0);
         lv_obj_set_style_bg_color(g_bar_rotulo[i], lv_color_make(86, 78, 128), 0);
         lv_obj_set_style_bg_opa(g_bar_rotulo[i], LV_OPA_COVER, 0);
@@ -1169,6 +1211,19 @@ static void criar_mascote(lv_obj_t *pai, mascote_t *m)
     lv_obj_set_style_text_color(m->project, lv_color_make(134, 144, 158), 0);
     lv_label_set_text(m->project, "");
 
+    /* Um unico objeto: fundo circular e glifo, por cima do canto da foto. */
+    m->provider_badge = lv_label_create(pai);
+    lv_obj_set_size(m->provider_badge, 72, 72);
+    lv_obj_set_style_radius(m->provider_badge, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(m->provider_badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_font(m->provider_badge, &wisp_provider_large_font, 0);
+    lv_obj_set_style_text_color(m->provider_badge, lv_color_make(20, 24, 28), 0);
+    lv_obj_set_style_text_align(m->provider_badge, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_pad_top(m->provider_badge, 18, 0);
+    lv_label_set_text(m->provider_badge, "");
+    so_decoracao(m->provider_badge);
+    lv_obj_add_flag(m->provider_badge, LV_OBJ_FLAG_HIDDEN);
+
     m->alvo = WISP_OFFLINE;
     m->anterior = WISP_COUNT;
     m->olho_alt = 6;
@@ -1179,6 +1234,13 @@ static void criar_mascote(lv_obj_t *pai, mascote_t *m)
 
 void ui_create(void)
 {
+    /* Uma unica alocacao permite ao allocator usar PSRAM quando disponivel,
+     * em vez de reservar este cache na escassa RAM interna estatica. */
+    g_limites = heap_caps_calloc(2, sizeof(*g_limites), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!g_limites) g_limites = lv_malloc_zeroed(2 * sizeof(*g_limites));
+    LV_ASSERT_MALLOC(g_limites);
+    g_fonte_tag = lv_font_montserrat_16;
+    g_fonte_tag.fallback = &wisp_provider_font;
     lv_obj_t *raiz = lv_screen_active();
     lv_obj_set_style_bg_color(raiz, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(raiz, LV_OPA_COVER, 0);
@@ -1203,6 +1265,12 @@ void ui_create(void)
         lv_obj_remove_flag(tiles[i], LV_OBJ_FLAG_SCROLLABLE);
     }
     criar_painel(g_tile_painel);
+    for (lv_indev_t *indev = lv_indev_get_next(NULL); indev; indev = lv_indev_get_next(indev)) {
+        if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
+            lv_indev_add_event_cb(indev, gesto_limites, LV_EVENT_PRESSED, NULL);
+            lv_indev_add_event_cb(indev, gesto_limites, LV_EVENT_RELEASED, NULL);
+        }
+    }
 
     carregar_fotos();
     for (int i = 0; i < WISP_MAX_SESSIONS; i++) criar_mascote(tela, &g_m[i]);
@@ -1392,8 +1460,8 @@ void ui_update(const wisp_data_t *d)
                  * ja pegou o rodape e a chama antes dela. */
                 lv_obj_t *o[] = {g_m[i].corpo, g_m[i].wisp, g_m[i].detail,
                                  g_m[i].project, g_m[i].chama, g_m[i].foto,
-                                 g_m[i].braco[0], g_m[i].braco[1]};
-                for (size_t k = 0; k < 8; k++)
+                                 g_m[i].braco[0], g_m[i].braco[1], g_m[i].provider_badge};
+                for (size_t k = 0; k < sizeof(o) / sizeof(o[0]); k++)
                     if (o[k]) lv_obj_add_flag(o[k], LV_OBJ_FLAG_HIDDEN);
             }
             for (int k = 0; k < QTD_INTERROG; k++)
@@ -1430,6 +1498,21 @@ void ui_update(const wisp_data_t *d)
             const wisp_session_t *s = sem_sessao ? &VAZIA : &d->sessions[esc];
             mascote_t *m = &g_m[i];
             m->alvo = s->state;
+
+            bool codex = strcmp(s->provider, "codex") == 0;
+            bool claude = strcmp(s->provider, "claude") == 0;
+            if (!sem_sessao && s->state != WISP_OFFLINE && (codex || claude)) {
+                if (strcmp(m->ult_provider, s->provider) != 0) {
+                    snprintf(m->ult_provider, sizeof(m->ult_provider), "%s", s->provider);
+                    lv_label_set_text(m->provider_badge, codex ? WISP_ICON_CODEX : WISP_ICON_CLAUDE);
+                    lv_obj_set_style_bg_color(m->provider_badge,
+                        codex ? lv_color_make(35, 154, 140) : lv_color_make(217, 119, 87), 0);
+                    ESP_LOGI(TAG, "mascot provider: %s", s->provider);
+                }
+                lv_obj_remove_flag(m->provider_badge, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(m->provider_badge, LV_OBJ_FLAG_HIDDEN);
+            }
 
             const char *txt = s->detail[0] ? s->detail : NOME[s->state];
             if (strncmp(txt, m->ult_detalhe, sizeof(m->ult_detalhe)) != 0) {
@@ -1534,39 +1617,52 @@ void ui_update(const wisp_data_t *d)
         }
     }
 
+    memcpy(g_limites[0], d->limits, sizeof(g_limites[0]));
+    memcpy(g_limites[1], d->extra_limits, sizeof(g_limites[1]));
+    g_qtd_limites[0] = d->limit_count;
+    g_qtd_limites[1] = d->extra_limit_count;
+    g_idade_limites[0] = d->limits_age_s;
+    g_idade_limites[1] = d->extra_limits_age_s;
+    if (!g_qtd_limites[1]) g_limites_extras = false;
+    atualizar_limites();
+
+    bsp_display_unlock();
+}
+
+/* Chamado apenas com o mutex do LVGL ja adquirido. */
+static void atualizar_limites(void)
+{
+    int page = g_limites_extras ? 1 : 0;
+    const wisp_limit_t *bars = g_limites[page];
+    int count = g_qtd_limites[page], age = g_idade_limites[page];
     /* —— painel de limites ——
      * Com guarda de mudanca. Sem ela reescreviamos 4 barras x 4 rotulos a
      * cada consulta (600ms), cada lv_label_set_text invalidando area, tudo
      * isso SEGURANDO o mutex do LVGL. A task do LVGL, que e quem le o touch,
      * ficava sem rodar — e o deslize demorava segundos para pegar. */
-    uint32_t assinatura = (uint32_t) d->limit_count * 2654435761u;
-    for (int i = 0; i < d->limit_count && i < MAX_BARRAS; i++) {
-        const wisp_limit_t *b = &d->limits[i];
+    uint32_t assinatura = (uint32_t) count * 2654435761u + g_limites_extras;
+    assinatura = assinatura * 31u + (uint32_t) (g_qtd_limites[1] > 0);
+    for (int i = 0; i < count && i < MAX_BARRAS; i++) {
+        const wisp_limit_t *b = &bars[i];
         assinatura = assinatura * 31u + (uint32_t) b->pct;
         assinatura = assinatura * 31u + (uint32_t) b->active;
+        assinatura = assinatura * 31u + (uint32_t) b->elapsed_pct;
+        for (const char *c = b->provider; *c; c++) assinatura = assinatura * 31u + (uint8_t) *c;
         for (const char *c = b->label; *c; c++) assinatura = assinatura * 31u + (uint8_t) *c;
         for (const char *c = b->resets_in; *c; c++) assinatura = assinatura * 31u + (uint8_t) *c;
         for (const char *c = b->severity; *c; c++) assinatura = assinatura * 31u + (uint8_t) *c;
     }
-    assinatura = assinatura * 31u + (uint32_t)(d->limits_age_s / 60);
+    assinatura = assinatura * 31u + (age < 0 ? UINT32_MAX : (uint32_t)(age / 60));
 
-    /* PRIMEIRA VEZ EXPLICITA, e nao "ult_assinatura = 0".
-     *
-     * A assinatura de "nenhum limite" vale exatamente zero: com limit_count 0
-     * o laco acima nao roda, e limits_age_s = -1 dividido por 60 trunca para 0
-     * em C. Partindo ult_assinatura de 0, o primeiro update era descartado por
-     * parecer repeticao — e o painel ficava como nasceu, quatro barras vazias
-     * sem texto nenhum, nem o "limits unavailable" que existe para explicar o
-     * vazio. Num aparelho sem WiFi provisionado isso nunca se desfaz, porque
-     * nunca chega um estado com limites de verdade para mudar a assinatura.
-     *
-     * Sentinela em vez de valor impossivel porque nao existe valor impossivel:
-     * a hash pode dar qualquer uint32. */
+    /* Primeiro update explicito: qualquer uint32 pode ser uma hash valida.
+     * Mesmo sem limites, a primeira leitura precisa esconder os cartoes vazios
+     * e mostrar "limits unavailable". */
     static bool primeiro_update = true;
     static uint32_t ult_assinatura = 0;
     if (primeiro_update || assinatura != ult_assinatura) {
         primeiro_update = false;
         ult_assinatura = assinatura;
+        lv_label_set_text(g_titulo_limites, g_limites_extras ? "MORE LIMITS" : "USAGE LIMITS");
 
         /* Quantidade de limites mudou: reposiciona a pilha e limpa a tela.
          *
@@ -1576,33 +1672,31 @@ void ui_update(const wisp_data_t *d)
          * antigo ACESO no lugar, indistinguivel de conteudo valido. E a mesma
          * armadilha que a troca de arranjo dos mascotes documenta. */
         static int ult_quantos = -1;
-        if (d->limit_count != ult_quantos) {
-            ult_quantos = d->limit_count;
-            posicionar_cards(d->limit_count);
+        if (count != ult_quantos) {
+            ult_quantos = count;
+            posicionar_cards(count);
             lv_obj_invalidate(g_tile_painel);
         }
 
         for (int i = 0; i < MAX_BARRAS; i++) {
-            if (i >= d->limit_count) {
+            if (i >= count) {
                 lv_obj_add_flag(g_card[i], LV_OBJ_FLAG_HIDDEN);
                 continue;
             }
-            const wisp_limit_t *b = &d->limits[i];
+            const wisp_limit_t *b = &bars[i];
             lv_obj_remove_flag(g_card[i], LV_OBJ_FLAG_HIDDEN);
 
             char tmp[40];
             snprintf(tmp, sizeof(tmp), "%d%%", b->pct);
             lv_label_set_text(g_bar_pct[i], tmp);
 
-            lv_label_set_text(g_bar_rotulo[i], b->label);
-            /* Pilula ACESA no limite que esta valendo, apagada nos outros.
-             * A cor da barra diz "quanto ja gastei"; a pilula acesa diz "e este
-             * que vai te parar primeiro". Duas perguntas, dois canais — juntar
-             * as duas na mesma cor perderia uma delas. */
+            /* Identidade do provedor na tag; consumo continua na barra. */
+            bool codex = strcmp(b->provider, "codex") == 0 || strncmp(b->label, "Codex ", 6) == 0;
+            snprintf(tmp, sizeof(tmp), "%s %s", codex ? WISP_ICON_CODEX : WISP_ICON_CLAUDE, b->label);
+            lv_label_set_text(g_bar_rotulo[i], tmp);
             lv_obj_set_style_bg_color(g_bar_rotulo[i],
-                b->active ? lv_color_make(96, 86, 146) : lv_color_make(52, 50, 66), 0);
-            lv_obj_set_style_text_color(g_bar_rotulo[i],
-                b->active ? lv_color_make(236, 238, 246) : lv_color_make(150, 156, 170), 0);
+                codex ? lv_color_make(35, 154, 140) : lv_color_make(217, 119, 87), 0);
+            lv_obj_set_style_text_color(g_bar_rotulo[i], lv_color_make(20, 24, 28), 0);
 
             lv_bar_set_value(g_bar[i], b->pct, LV_ANIM_OFF);
             lv_obj_set_style_bg_color(g_bar[i], cor_do_pct(b->pct), LV_PART_INDICATOR);
@@ -1617,15 +1711,15 @@ void ui_update(const wisp_data_t *d)
         }
 
         char fr[48];
-        if (d->limits_age_s < 0) snprintf(fr, sizeof(fr), "limits unavailable");
-        else snprintf(fr, sizeof(fr), "%d min ago", d->limits_age_s / 60);
+        if (age < 0) snprintf(fr, sizeof(fr), "limits unavailable");
+        else snprintf(fr, sizeof(fr), "%d min ago%s", age / 60,
+                      g_limites_extras ? " - swipe up" : g_qtd_limites[1] ? " - swipe down" : "");
         lv_label_set_text(g_frescor, fr);
         lv_obj_set_style_text_color(g_frescor,
-            d->limits_age_s > 900 ? lv_color_make(232, 193, 90)
+            age > 900 ? lv_color_make(232, 193, 90)
                                      : lv_color_make(120, 128, 140), 0);
     }
 
-    bsp_display_unlock();
 }
 
 void ui_swipe(int direcao)

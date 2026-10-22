@@ -5,18 +5,18 @@
 <h1 align="center">Wisp AI</h1>
 
 <p align="center">
-  A mascot that shows you what Claude Code is doing.
+  A mascot that shows you what Claude Code and Codex are doing.
 </p>
 
 In your Mac's menu bar, and optionally on a small AMOLED screen sitting on your
 desk.
 
-Every active Claude session becomes a little character with its own state:
+Every active Claude or Codex session becomes a little character with its own state:
 working, running a tool, waiting for your permission, asking you a question,
 done, failed. When nothing is running the screen turns into a clock and a
 weather forecast — a motionless character tells you nothing.
 
-In the menu bar you get usage, subscription limits and your open sessions
+In the menu bar you get both providers' subscription limits, Claude usage and your open sessions
 without leaving what you were doing.
 
 <p align="center">
@@ -48,8 +48,8 @@ Nothing else: the bridge runs on the Python that already ships with the
 system, and the app has no dependencies at all.
 
 The installer builds the app, installs it into `~/Applications`, generates
-your token, asks whether it may register the Claude Code hooks — keeping a
-copy of your `settings.json` first — and, if a board is plugged into USB,
+your token, offers to register Claude Code and Codex hooks — keeping a
+copy of existing settings first — and, if a board is plugged into USB,
 offers to flash it right there. It never asks for `sudo`, installs nothing
 globally and touches no system configuration.
 
@@ -94,15 +94,19 @@ rotates the image with it. It only speaks 2.4GHz WiFi.
 
 ## What it does on your machine
 
-Transparency matters here, because the app reads your Claude Code data:
+Transparency matters here, because the app reads local agent data:
 
 | what | where | why |
 |---|---|---|
 | reads the transcripts | `~/.claude/projects/**/*.jsonl` | counting requests and tokens |
 | reads the limits cache | `~/.claude.json` | the subscription percentages |
 | appends hooks | `~/.claude/settings.json` | knowing what Claude is doing |
+| appends Codex hooks | `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`) | knowing what Codex is doing |
+| calls Codex App Server | `account/rateLimits/read` | real subscription limits, using Codex's existing login |
+| caches Codex limits | `~/.wisp/codex-limits.json` | retaining the last reading and retry schedule |
 | writes configuration | `~/.wisp/config.json` | token, port, city |
 | copies the hook | `~/.wisp/hook.sh` | so you can delete the clone afterwards |
+| copies the Codex hook | `~/.wisp/codex-hook.sh` | independent installation and removal |
 | flashing tools | `~/.wisp/tools/` | only if you flash the board |
 | runs a local server | `127.0.0.1:4666` | the board fetches state from here |
 
@@ -110,9 +114,30 @@ The hooks are appended to yours, never written over them, and the file is
 copied first. `bridge/install_hook.py --dry-run` shows what would change;
 `--remove` undoes it.
 
-**Nothing leaves your machine.** There is no telemetry and no server of ours.
-The only outbound connections are the weather forecast (Open-Meteo, no signup)
-and, once at install time, discovering your city from your IP.
+There is no telemetry and no server of ours. Agent events stay on your machine
+and local network. Outbound connections fetch the weather, discover your city
+at setup, and read subscription limits from Anthropic and Codex's service.
+
+### Enable Codex
+
+Install and sign in to Codex CLI, then run:
+
+```bash
+/usr/bin/python3 bridge/install_codex_hook.py --dry-run
+/usr/bin/python3 bridge/install_codex_hook.py
+```
+
+Review and trust Wisp's hooks in Codex's `/hooks` browser, then start a new
+session. The installer preserves other hooks and never writes trust records.
+`--remove` removes only Wisp's Codex handlers. Claude's installer stays independent.
+The integration was developed against Codex CLI 0.163.0; use a version with
+the documented lifecycle hooks and App Server quota method.
+
+Hooks post to `/hook/codex`; the existing `/hook` remains Claude's endpoint.
+Wisp understands Codex's string model name, questions, approvals, compaction
+and interruption. Hosted tools do not all emit tool hooks, and Codex does not
+document Claude's `StopFailure`/`PostToolUseFailure` events, so error-state
+coverage is not identical. See the [official hook reference](https://learn.chatgpt.com/docs/hooks).
 
 ### About the network
 
@@ -127,8 +152,39 @@ config keeps it working, and the app shows a yellow warning until you reflash.
 
 ## Subscription limits
 
-The app fetches the percentages **straight from Anthropic**, on the same
-endpoint Claude Code uses (`GET /api/oauth/usage`), every 5 minutes. They are
+The Mac panel shows **Claude and Codex separately**, with the reading's age,
+percentage used and time until reset. The board's main panel shows **Claude
+Weekly, Claude 5h and Codex Weekly together**, in that order when available.
+Claude tags and Mac limit bars are orange; Codex uses teal. Both board tags
+include their provider icon. The Mac menu bar shows the same icons beside the percentages:
+
+<img src="docs/menubar.png" width="124" alt="Claude and Codex quota icons in the menu bar">
+
+**Swipe down** on the limits panel
+for model-specific limits such as Weekly Fable and other windows (including
+Codex 5h, if provided); **swipe up** returns to the main limits. Horizontal
+navigation to the mascots is unchanged. There is no timed provider rotation.
+The footer reports the oldest reading on the visible page; gestures do not
+trigger quota requests. Weekly Codex windows are identified by their actual
+7-day duration, whether returned as the primary or secondary window.
+
+The desktop toy and board mascot have a small provider badge over their lower
+right corner: orange Claude or teal Codex. The badge follows the same session
+that supplies the mascot's state, prioritizing sessions waiting for input.
+It disappears when no session is represented.
+
+Codex limits come from the documented
+[`account/rateLimits/read`](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt)
+method. Wisp starts a short-lived local `codex app-server`, reads quotas and
+closes it; it never starts a model turn or reads authentication tokens itself.
+It refreshes every 5 minutes, with increasing delays on failure. A restart
+preserves the last successful reading and retry deadline. Only returned windows
+are shown: a weekly-only account does not get an invented 5-hour bar.
+
+The app fetches Claude percentages **straight from Anthropic**, on the same
+endpoint Claude Code uses (`GET /api/oauth/usage`). Completed Claude turns and
+expired windows trigger a refresh after a 10-minute minimum interval; otherwise
+it refreshes hourly. Rate-limit responses apply a persistent backoff. They are
 the same numbers you see in Claude Code's usage panel, without depending on
 you opening it.
 
@@ -146,12 +202,15 @@ nobody opened the usage panel. When the cache is the source, the app shows its
 age next to the number and dims it, instead of presenting stale data as if it
 were current.
 
-You can turn the fetching off at any time under **Fetch real limits** in the
-panel.
+You can turn Anthropic fetching off under **Fetch Claude limits** in the panel.
+Codex fetching runs independently in the bridge. Failures retain the last good
+reading and show an error; unavailable limits are never presented as 0%.
+Expired windows show a dash in the app and are omitted from the board payload
+because existing firmware does not interpret the expiry flag.
 
 ### Usage computed locally
 
-Independently of all that, the app computes usage from your transcripts over
+Independently of all that, the app computes **Claude** usage from its transcripts over
 the same windows (5h and 7 days) and compares it against your own peak of the
 last 30 days. That number depends on no credential, no network and no cache:
 it is always current. It answers "is today outside my normal?", which is a
@@ -168,12 +227,9 @@ promised.
 machine lives in the bridge. Adding an agent means mapping its events onto the
 seven states.
 
-- [ ] **Codex CLI** — nearly a drop-in. Its hooks ship the same vocabulary we
-      already use (`SessionStart`, `UserPromptSubmit`, `PreToolUse`,
-      `PostToolUse`, `PermissionRequest`, `Stop`), configured in
-      `~/.codex/hooks.json` or in `config.toml` under
-      `[features] codex_hooks = true`. The work is a second installer and a
-      payload adapter — the field names differ from Claude Code's.
+- [x] **Codex** — separate hook installer, provider-aware sessions, real quota
+      collection and simultaneous board limits with vertical paging. The mixed-provider limits
+      display was verified on the attached board on 2026-10-22.
 - [ ] **Cursor** — feasible with a translation layer. The vocabulary is
       different (`beforeShellExecution`, `beforeMCPExecution`,
       `beforeReadFile`, `afterFileEdit`, `stop`), so *tool*, *working* and
@@ -194,8 +250,8 @@ seven states.
 
 **Elsewhere.**
 
-- [ ] Usage and limits are Anthropic-specific today; they need a shape that
-      survives more than one provider.
+- [ ] Local token/request totals for Codex. Subscription limits already support
+      both providers; transcript-derived usage remains labelled Claude-only.
 - [ ] Linux support for the bridge (the board side is already portable; the
       port is just `/dev/ttyACM0`).
 - [ ] A ready-made mascot pack, so the vector character is a choice and not
@@ -205,12 +261,54 @@ seven states.
 
 ```bash
 /usr/bin/python3 bridge/install_hook.py --remove   # removes the hooks
+/usr/bin/python3 bridge/install_codex_hook.py --remove
 rm -rf ~/Applications/Wisp.app ~/.wisp
 ```
 
 Everything Wisp creates lives under those two paths. `--remove` also clears
 entries from an older install that pointed at the clone, and keeps a backup
 first.
+
+## Core verification
+
+```bash
+/usr/bin/python3 -m unittest discover -s bridge -v
+./mac/build.sh
+./mac/shots.sh
+```
+
+The tests use synthetic events and an isolated HTTP server. They cover provider
+separation, quota expiry, retry/cache persistence, App Server process cleanup,
+stable main/extra pages, quota window selection and preserving existing hooks. Live Codex quota reads and
+the installed Mac bridge were also checked during development.
+
+On 2026-10-22, both S3 and C6 firmware builds passed with LVGL pinned to
+9.5.0 (the asset converter rejects the registry's `9.6.0~1` version string).
+The attached board was independently identified as an **ESP32-S3**. Its app
+partition was backed up, its partition table checked against the build, and
+only the app was flashed; the flash hash was verified. WiFi and artwork
+partitions were preserved. The final stress run exercised up to four displayed
+sessions and six Claude/Codex badge alternations, with 92 samples and a maximum
+`/state` response of 898 bytes (firmware buffer: 4096). That run includes the
+reboot; a final 12-sample check showed continuous polling (`board_age_s: 0`).
+The user confirmed the orange Claude and teal Codex tags, then verified that
+swiping down opens Weekly Fable and swiping up restores the main limits.
+Vertical navigation uses touch press/release coordinates so slow drags do not
+depend on LVGL's gesture velocity threshold.
+Provider icons use flash-resident glyphs at 18 pixels for tags and 36 pixels
+inside the board's 72-pixel mascot badges. The desktop badge is 56 points with
+a 32-point icon. The user confirmed the enlarged badges and normal navigation.
+The S3 uses a two-line draw buffer, a 128-byte internal allocation threshold,
+and eight static WiFi TX buffers. PSRAM forces static TX despite the shared
+dynamic-buffer setting; leaving the static count implicit reserved 16 buffers.
+The explicit count raised observed free DMA memory from about 1.6KB to 15.6KB
+(largest free block: 14KB). No allocation or display errors appeared in the
+final monitored stress run. The C6 was compiled, not flashed or tested on
+hardware in this run. The signed Mac app was rebuilt and installed, and its
+panel and floating previews regenerated.
+
+Provider artwork sources and the regeneration command are documented in
+[assets/providers/ATTRIBUTION.md](assets/providers/ATTRIBUTION.md).
 
 ## License
 

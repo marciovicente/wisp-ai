@@ -13,9 +13,8 @@ import AppKit
 ///
 /// Here the split is different. One large character carries the STATE, a
 /// bubble says WHAT is happening, and a counter tells you there is more than
-/// one session. The board keeps splitting into several because there the space
-/// is dedicated: the whole screen belongs to the mascot, and nothing competes
-/// with it for attention.
+/// one session. A provider badge identifies whose state is being shown, using
+/// the same priority as the bubble and face.
 ///
 /// No backing plate: with the PNG already cut out, any rectangle behind it
 /// becomes a box floating on your desktop. The character has to look like it
@@ -36,12 +35,16 @@ struct FloatingContent: View {
         return bridge.data?.dominantState ?? .idle
     }
 
-    /// What shows up in the bubble: the most urgent session is the one talking.
-    private var speech: (String, String)? {
-        guard let d = bridge.data, !d.sessions.isEmpty else { return nil }
+    /// The bubble and badge belong to the same session that supplies the face.
+    private var representedSession: Session? {
+        guard bridge.state.alive, let d = bridge.data, !d.sessions.isEmpty else { return nil }
         let dom = d.dominantState
-        let s = d.sessions.first { MascotState($0.st) == dom } ?? d.sessions[0]
-        let what = s.dt.isEmpty ? dom.label : s.dt
+        return d.sessions.first { MascotState($0.st) == dom } ?? d.sessions[0]
+    }
+
+    private var speech: (String, String)? {
+        guard let s = representedSession else { return nil }
+        let what = s.dt.isEmpty ? state.label : s.dt
         return (what, s.pj)
     }
 
@@ -52,6 +55,13 @@ struct FloatingContent: View {
                     .padding(.bottom, 2)
             }
             Mascot(state: state, side: size)
+                .overlay(alignment: .bottomTrailing) {
+                    if let session = representedSession {
+                        ProviderBadge(provider: session.pr ?? "claude")
+                            // Inset past the sprite's transparent animation margin.
+                            .padding(size * 0.075)
+                    }
+                }
         }
         .padding(8)
         // No background. See the comment at the top.

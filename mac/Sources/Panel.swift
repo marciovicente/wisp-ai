@@ -4,6 +4,10 @@ import ServiceManagement
 /// State colours — the same ones the mascot uses on the board, so you never
 /// have to learn two visual vocabularies for the same information.
 enum Palette {
+    static func provider(_ name: String) -> Color {
+        name == "codex" ? Color(red: 35/255, green: 154/255, blue: 140/255)
+                        : Color(red: 217/255, green: 119/255, blue: 87/255)
+    }
     static func state(_ name: String) -> Color {
         switch name {
         case "working": return Color(red: 0.98, green: 0.55, blue: 0.20)
@@ -26,10 +30,11 @@ enum Palette {
 
 struct SectionHeader: View {
     let title: String
+    var tint: Color? = nil
     var body: some View {
         Text(title.uppercased())
             .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.tertiary))
             .kerning(0.6)
     }
 }
@@ -37,6 +42,15 @@ struct SectionHeader: View {
 struct LimitBar: View {
     let limit: Limit
     let trustworthy: Bool
+    var provider: String = "claude"
+
+    private var valueStyle: AnyShapeStyle {
+        if limit.expired || !trustworthy { return AnyShapeStyle(.tertiary) }
+        if limit.s == "warning" || limit.s == "critical" {
+            return AnyShapeStyle(Palette.severity(limit.s))
+        }
+        return AnyShapeStyle(.primary)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -52,7 +66,7 @@ struct LimitBar: View {
                 // instead of a number we know to be wrong.
                 Text(limit.expired ? "—" : "\(limit.p)%")
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(limit.expired || !trustworthy ? .tertiary : .primary)
+                    .foregroundStyle(valueStyle)
                 Text(limit.expired ? "expired" : limit.r)
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
@@ -65,7 +79,7 @@ struct LimitBar: View {
                     // claim on the screen, and there is nothing to claim.
                     if !limit.expired {
                         Capsule()
-                            .fill(Palette.severity(limit.s).opacity(trustworthy ? 1 : 0.35))
+                            .fill(Palette.provider(provider).opacity(trustworthy ? 1 : 0.35))
                             .frame(width: max(2, g.size.width * CGFloat(limit.p) / 100))
                     }
                 }
@@ -82,6 +96,9 @@ struct SessionRow: View {
             // One mascot per session, same as the board. A coloured dot would
             // mean memorising a colour code; the character you read directly.
             Mascot(state: MascotState(s.st), side: 20)
+            Text(s.providerName)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.secondary)
             Text(s.pj.isEmpty ? "—" : s.pj)
                 .font(.system(size: 11, weight: .medium))
                 .lineLimit(1)
@@ -114,8 +131,10 @@ struct Panel: View {
 
             if let d = bridge.data {
                 if d.open_network == true { networkWarning }
+                if let groups = d.providers {
+                    ForEach(groups) { providerLimits($0) }
+                } else if !d.limits.isEmpty { limits(d) }
                 if let w = d.windows, w.ok { windowUsage(w) }
-                if !d.limits.isEmpty { limits(d) }
                 todayUsage(d)
                 sessions(d)
                 board(d)
@@ -205,13 +224,33 @@ struct Panel: View {
         }
     }
 
-    /// Usage computed here, from the transcripts. It sits ABOVE the
-    /// subscription limits on purpose: this number is always current, that one
-    /// depends on a cache Claude Code sometimes lets age for days.
+    private func providerLimits(_ group: ProviderLimits) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                SectionHeader(title: "\(group.name) limits", tint: Palette.provider(group.provider))
+                Spacer()
+                if group.age_s >= 0 {
+                    Text("\(group.source == "live" ? "updated" : "cache") · \(shortAge(group.age_s))")
+                        .font(.system(size: 9))
+                        .foregroundStyle(group.trustworthy ? Color.secondary : Palette.severity("warning"))
+                }
+            }
+            if group.limits.isEmpty {
+                Text("Limits unavailable")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            ForEach(group.limits) { LimitBar(limit: $0, trustworthy: group.trustworthy, provider: group.provider) }
+            if !group.error.isEmpty {
+                Text(group.error).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }
+    }
+
+    /// Claude's transcript-derived usage, kept separate from subscription quotas.
     @ViewBuilder
     private func windowUsage(_ w: Windows) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            SectionHeader(title: "Usage · always current")
+            SectionHeader(title: "Claude usage · local")
             if let s = w.session { band("Session 5h", s) }
             if let s = w.week { band("Week 7d", s) }
             if let days = w.history_d {
@@ -253,7 +292,7 @@ struct Panel: View {
 
     private func todayUsage(_ d: AppState) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            SectionHeader(title: "Today")
+            SectionHeader(title: "Claude today")
             HStack(spacing: 14) {
                 metric("\(d.usage.requests ?? 0)", "requests")
                 metric(compact(d.usage.output), "output")
@@ -325,7 +364,7 @@ struct Panel: View {
                   + "Drag it to position it.")
 
             Toggle(isOn: $bridge.fetchLimits) {
-                Text("Fetch real limits").font(.system(size: 11))
+                Text("Fetch Claude limits").font(.system(size: 11))
             }
             .toggleStyle(.checkbox)
             .help("Asks for keychain access to read the limits straight from "

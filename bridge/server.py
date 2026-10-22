@@ -1,5 +1,5 @@
 """
-Bridge between Claude Code and the mascot on the ESP32-S3.
+Bridge between Claude Code / Codex and the Wisp clients.
 
 Takes hook events from Claude Code, derives a state, and serves that state to
 the board over HTTP.
@@ -39,6 +39,8 @@ import weather  # noqa: E402
 import announce  # noqa: E402
 import config   # noqa: E402
 import rolling  # noqa: E402
+import codex_limits  # noqa: E402
+import providers  # noqa: E402
 
 PORT = 4666
 
@@ -66,7 +68,7 @@ ERROR = "error"          # failed
 
 # Tools that mean "Claude stopped and the ball is in your court".
 # AskUserQuestion: a question with options. ExitPlanMode: a plan to approve.
-BLOCKING_TOOLS = {"AskUserQuestion", "ExitPlanMode"}
+BLOCKING_TOOLS = {"AskUserQuestion", "ExitPlanMode", "request_user_input"}
 
 
 def _question_label(tool: str, tool_input) -> str:
@@ -79,11 +81,11 @@ def _question_label(tool: str, tool_input) -> str:
     """
     if tool == "ExitPlanMode":
         return "approve plan"
-    qs = (tool_input or {}).get("questions") or []
-    if not qs:
+    qs = (tool_input if isinstance(tool_input, dict) else {}).get("questions") or []
+    if not isinstance(qs, list) or not qs:
         return "question"
     first = qs[0] if isinstance(qs[0], dict) else {}
-    label = first.get("header") or first.get("question") or "question"
+    label = str(first.get("header") or first.get("question") or first.get("title") or "question")
     if len(qs) > 1:
         label = f"{label} +{len(qs) - 1}"
     return label
@@ -101,7 +103,7 @@ def _notification_label(msg) -> str:
     information is the last word, the tool name. Same reasoning as
     _question_label just above, which already solved this for the other path.
     """
-    m = (msg or "").strip()
+    m = str(msg or "").strip()
     if not m:
         return "needs you"
     marker = "permission to use "
@@ -174,7 +176,13 @@ def _local_ips() -> set:
 
 def _new_session() -> dict:
     return {"status": IDLE, "detail": "", "model": "", "project": "",
-            "last_event": 0.0, "done_at": 0.0}
+            "last_event": 0.0, "done_at": 0.0, "provider": "claude", "id": "",
+            "tools": {}}
+
+
+def _wire_text(value: str, size: int) -> str:
+    """Fit the firmware's byte arrays without splitting a UTF-8 character."""
+    return value.encode("utf-8")[:size].decode("utf-8", errors="ignore")
 
 
 class State:
@@ -200,6 +208,7 @@ class State:
         # two-day-old cache showing windows that had already reset.
         self.live_limits, self.live_limits_at = limits.load_live()
         self.limits_error = ""
+        self.codex = codex_limits.Collector()
         # Who was the last NON-local client to fetch /state, and when. That is
         # how we know the board is alive: it is the only thing fetching from
         # outside. The menu bar app reads this to show the link.
@@ -222,21 +231,36 @@ class State:
         self.parade_until = 0.0
         self.parade_secs = 10.0
 
-    def apply(self, payload: dict) -> None:
-        """Translates a Claude Code hook event into a mascot state."""
+    def apply(self, payload: dict, provider: str = "claude") -> None:
+        """Translate provider hooks without letting sessions overwrite each other."""
+        if not isinstance(payload, dict) or provider not in providers.NAMES:
+            return
         ev = payload.get("hook_event_name") or ""
+        if not isinstance(ev, str) or ev not in {"SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse",
+                      "PostToolUse", "PostToolUseFailure", "Notification", "PermissionRequest",
+                      "Stop", "StopFailure", "TaskCompleted", "Interrupt", "PreCompact",
+                      "PostCompact", "SubagentStart", "SubagentStop"}:
+            return
         now = time.time()
 
-        sid = payload.get("session_id") or "?"
+        raw_sid = payload.get("session_id")
+        if not isinstance(raw_sid, str) or not raw_sid:
+            return
+        sid = f"{provider}:{raw_sid}"
 
         with self.lock:
             self.events_seen += 1
             ss = self.sessions.setdefault(sid, _new_session())
+            ss["provider"], ss["id"] = provider, sid
             ss["last_event"] = now
 
-            if cwd := payload.get("cwd"):
+            cwd = payload.get("cwd")
+            if isinstance(cwd, str) and cwd:
                 ss["project"] = cwd.rstrip("/").split("/")[-1]
-            if model := (payload.get("model") or {}).get("id"):
+            model = payload.get("model")
+            if isinstance(model, dict):
+                model = model.get("id")
+            if isinstance(model, str) and model:
                 ss["model"] = model
 
             if ev == "SessionEnd":
@@ -247,8 +271,11 @@ class State:
 
             if ev == "UserPromptSubmit":
                 ss["status"], ss["detail"] = WORKING, "thinking"
+                ss["tools"].clear()
             elif ev == "PreToolUse":
-                tool = payload.get("tool_name") or "tool"
+                tool = str(payload.get("tool_name") or "tool")
+                if provider == "codex" and isinstance(payload.get("tool_use_id"), str):
+                    ss["tools"][payload["tool_use_id"]] = tool
                 if tool in BLOCKING_TOOLS:
                     # Claude is not working: it is blocked waiting for you.
                     ss["status"] = ASKING
@@ -257,30 +284,44 @@ class State:
                     ss["status"], ss["detail"] = TOOL, tool
             elif ev == "PostToolUse":
                 ss["status"], ss["detail"] = WORKING, "processing"
+                if provider == "codex":
+                    ss["tools"].pop(str(payload.get("tool_use_id")), None)
+                    if ss["tools"]:
+                        pending = list(ss["tools"].values())
+                        ss["status"] = ASKING if any(t in BLOCKING_TOOLS for t in pending) else TOOL
+                        ss["detail"] = "question" if ss["status"] == ASKING else pending[-1]
             elif ev == "PostToolUseFailure":
                 ss["status"] = ERROR
-                ss["detail"] = payload.get("tool_name") or "failed"
+                ss["detail"] = str(payload.get("tool_name") or "failed")
             elif ev in ("Notification", "PermissionRequest"):
                 ss["status"] = WAITING
-                ss["detail"] = _notification_label(payload.get("message"))
+                ss["detail"] = _notification_label(payload.get("message")) if provider == "claude" else str(payload.get("tool_name") or "permission")
             elif ev in ("Stop", "TaskCompleted"):
                 ss["status"], ss["detail"] = DONE, "done"
+                ss["tools"].clear()
                 ss["done_at"] = now
-                self.tasks_done += 1
+                # This counter drives the Anthropic fetch schedule in the Mac app.
+                if provider == "claude":
+                    self.tasks_done += 1
             elif ev == "StopFailure":
                 ss["status"], ss["detail"] = ERROR, "error"
+            elif ev == "Interrupt":
+                ss["status"], ss["detail"] = IDLE, "interrupted"
+                ss["tools"].clear()
             elif ev == "SessionStart":
-                ss["status"], ss["detail"] = IDLE, "ready"
-            elif ev == "SessionEnd":
-                ss["status"], ss["detail"] = IDLE, ""
+                if payload.get("source") != "compact":
+                    ss["status"], ss["detail"] = IDLE, "ready"
+            elif ev in ("PreCompact", "PostCompact"):
+                ss["status"], ss["detail"] = WORKING, "compacting" if ev == "PreCompact" else "thinking"
             elif ev in ("SubagentStart", "SubagentStop"):
                 ss["status"], ss["detail"] = WORKING, "subagent"
 
     PARADE_ORDER = [IDLE, WORKING, TOOL, ASKING, WAITING, DONE, ERROR]
 
-    def snapshot(self) -> dict:
+    def snapshot(self, groups: list | None = None, for_app: bool = False) -> dict:
         """Lean payload for the board — an ESP32 parsing JSON, no fat."""
         now = time.time()
+        groups = self.provider_limits() if groups is None else groups
         with self.lock:
             if now < self.parade_until:
                 i = int((now - (self.parade_until - self._parade_total))
@@ -329,10 +370,12 @@ class State:
                 # halfway: it drops out of the list entirely, instead of
                 # becoming an idle mascot lying that nothing is happening.
                 sessions.append({
+                    **({"id": v["id"]} if for_app else {}),
+                    "pr": v["provider"],
                     "st": status,
-                    "dt": detail[:40],
-                    "pj": v["project"][:24],
-                    "md": v["model"].replace("claude-", "")[:20],
+                    "dt": _wire_text(detail, 39),
+                    "pj": _wire_text(v["project"], 24),
+                    "md": _wire_text(v["model"].replace("claude-", ""), 20),
                     "age": int(now - v["last_event"]),
                 })
 
@@ -369,29 +412,14 @@ class State:
         if (wx := WEATHER.read()):
             snap["wx"] = wx
 
-        lim = self.subscription_limits()
-        if lim.get("ok"):
-            snap["lim"] = [
-                # "e" is the average-pace mark, 0-100, or -1 for "do not
-                # draw one" — the same unknown-sentinel the firmware already
-                # uses for limits_age_s, so a missing key and an unknowable
-                # value land on the identical code path there.
-                {"l": b["label"], "p": b["pct"], "r": b["resets_in"],
-                 "s": b["severity"], "a": b["active"],
-                 "x": bool(b.get("expired")),
-                 "e": b["elapsed_pct"] if b.get("elapsed_pct") is not None else -1}
-                for b in lim["bars"]
-            ]
-            snap["lim_age"] = lim["age_s"]
-            snap["lim_src"] = lim.get("source", "cache")
-            snap["peak"] = lim["peak"]
-        else:
-            snap["lim"] = []
-            snap["lim_age"] = -1
-            snap["lim_src"] = ""
-            snap["peak"] = -1
+        snap.update(providers.board_pages(groups))
+        snap["lim_pr"] = "mixed"
 
         return snap
+
+    def provider_limits(self) -> list:
+        return [providers.pack("claude", self.subscription_limits(), self.limits_error),
+                providers.pack("codex", self.codex.snapshot())]
 
     def subscription_limits(self) -> dict:
         """
@@ -453,7 +481,7 @@ WEATHER = weather.Weather()
 
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code: int, body: dict) -> None:
-        raw = json.dumps(body, separators=(",", ":")).encode()
+        raw = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
@@ -546,7 +574,9 @@ class Handler(BaseHTTPRequestHandler):
         elif route == "/app":
             # Menu bar app payload. Kept apart from /state on purpose: the
             # board should not carry bytes that only matter to the Mac.
-            snap = STATE.snapshot()
+            groups = STATE.provider_limits()
+            snap = STATE.snapshot(groups, for_app=True)
+            claude = groups[0]
             now = time.time()
             with STATE.lock:
                 board_ip, board_at = STATE.board_ip, STATE.board_at
@@ -568,11 +598,14 @@ class Handler(BaseHTTPRequestHandler):
                 "board_bat_chg": board_bat_chg,
                 "tasks_done": tasks_done,
                 "sessions": snap["s"],
-                "limits": snap["lim"],
-                "limits_age_s": snap["lim_age"],
-                "limits_source": snap.get("lim_src", ""),
+                # Legacy fields remain Claude-only, including its refresh trigger.
+                "limits": claude["limits"],
+                "limits_age_s": claude["age_s"],
+                "limits_source": claude["source"],
+                "providers": groups,
+                "limits_provider": snap.get("lim_pr", "claude"),
                 "limits_error": STATE.limits_error,
-                "peak": snap["peak"],
+                "peak": claude["peak"],
                 "usage": total,
                 "models": models,
                 "weather": snap.get("wx"),
@@ -632,7 +665,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True})
             return
 
-        if route != "/hook":
+        if route not in ("/hook", "/hook/claude", "/hook/codex"):
             self._send(404, {"error": "not found"})
             return
         try:
@@ -640,7 +673,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(n) or b"{}")
         except (ValueError, json.JSONDecodeError):
             payload = {}
-        STATE.apply(payload)
+        STATE.apply(payload, "codex" if route == "/hook/codex" else "claude")
         # Empty response: the hook must not influence Claude in any way.
         self._send(200, {})
 
@@ -658,6 +691,7 @@ def _shutdown(signum=None, frame=None):
     handling ends the process without going through it.
     """
     announce.stop()
+    STATE.codex.stop()
     sys.stdout.flush()
     sys.stderr.flush()
     # os._exit and not sys.exit: this same code is called from the thread that
@@ -704,6 +738,7 @@ def main():
     signal.signal(signal.SIGINT, _shutdown)
     _watch_parent()
     threading.Thread(target=STATE.refresh_usage, daemon=True).start()
+    STATE.codex.start()
     WEATHER.start()
     # Announce the bridge under a fixed name, so the board does not depend on
     # the Mac's hostname (which macOS renames on its own on a conflict).

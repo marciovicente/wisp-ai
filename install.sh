@@ -182,6 +182,23 @@ else
     warn "no terminal to ask on — hooks not registered"
 fi
 
+# Codex has its own hook file and trust review. Keep its helper separate so
+# uninstalling Claude's hooks cannot disconnect Codex.
+if [[ -d "${CODEX_HOME:-$HOME/.codex}" ]]; then
+    echo
+    step "Codex hooks"
+    if (( NO_HOOKS )); then
+        echo "   skipped (--no-hooks). Run bridge/install_codex_hook.py later."
+    elif answer="$(ask '   register the Codex hooks now? [Y/n] ')"; then
+        if [[ "${answer:-Y}" =~ ^[YySs]?$ ]]; then
+            /usr/bin/python3 "$ROOT/bridge/install_codex_hook.py" | sed 's/^/   /' \
+                || warn "Codex hooks failed; run bridge/install_codex_hook.py later"
+        fi
+    else
+        warn "no terminal to ask on — Codex hooks not registered"
+    fi
+fi
+
 # ————————————————————————————————— 5. the board, if there is one
 
 if (( ! NO_BOARD )) && compgen -G "/dev/cu.usbmodem*" >/dev/null; then

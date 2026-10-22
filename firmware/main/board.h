@@ -71,11 +71,13 @@
 
 #define BOARD_TEM_PSRAM         1
 
-/* 4 linhas, e o número é baixo por um motivo que não existe no C6: com o buffer
+/* 2 linhas, e o número é baixo por um motivo que não existe no C6: com o buffer
  * na PSRAM, cada flush paga um buffer de rebote em RAM interna alocado na hora,
  * e sob fragmentação essa alocação falha — flush que falha deixa o pixel velho
- * na tela, indistinguível de corrupção. Foi 16, depois 8, depois 4. */
-#define BOARD_LVGL_LINHAS       4
+ * na tela, indistinguível de corrupção. Foi 16, depois 8, depois 4. Ao alternar
+ * os limites com WiFi ativo, 4 ainda causou ESP_ERR_NO_MEM no SPI e no socket.
+ * Duas linhas liberam 1920 bytes e limitam o rebote ao mesmo tamanho. */
+#define BOARD_LVGL_LINHAS       2
 
 /* Os três são GPIO nesta placa, e os pinos foram medidos: o BSP declara
  * BSP_CAPS_BUTTONS 0 e não documenta nenhum.

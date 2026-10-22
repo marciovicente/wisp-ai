@@ -31,27 +31,10 @@ struct WispApp: App {
         MenuBarExtra {
             Panel(bridge: bridge)
         } label: {
-            // Icon + the number that matters. It draws little attention while
-            // everything is fine, and the percentage climbs with the pressure.
-            HStack(spacing: 3) {
-                Image(systemName: barIcon)
-                Text(bridge.barLabel)
-            }
-            .onAppear { bridge.start() }
+            MenuBarUsage(bridge: bridge)
+                .onAppear { bridge.start() }
         }
         .menuBarExtraStyle(.window)
     }
 
-    /// The icon tells the state before you open the panel.
-    private var barIcon: String {
-        guard bridge.state.alive else { return "bolt.slash" }
-        guard let d = bridge.data else { return "bolt" }
-        if d.sessions.contains(where: { $0.st == "asking" || $0.st == "waiting" }) {
-            return "bolt.badge.checkmark"   // the ball is in your court
-        }
-        if d.sessions.contains(where: { $0.st == "working" || $0.st == "tool" }) {
-            return "bolt.fill"             // Claude working
-        }
-        return "bolt"
-    }
 }

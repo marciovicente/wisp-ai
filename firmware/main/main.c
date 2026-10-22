@@ -40,7 +40,7 @@ static const char *TAG = "wisp";
 #define NVS_NS        "wisp"
 #define PORTA_BRIDGE  4666
 #define INTERVALO_MS  600      /* pausa entre consultas ao /state */
-#define RESP_MAX      2048     /* /state mede ~290 bytes; folga de 7x */
+#define RESP_MAX      4096     /* duas paginas de limites + quatro sessoes */
 #define TAM_PILHA_REDE 6144    /* o que sempre foi; ver o log de high-water mark */
 
 static EventGroupHandle_t s_eventos;
@@ -99,7 +99,7 @@ static bool s_bat_carregando = false;
  *
  * Trocar velocidade que ninguem ve por estabilidade que todo mundo ve. */
 /* Quantas linhas o buffer do LVGL cobre por flush. O valor vem da PLACA
- * (BOARD_LVGL_LINHAS, em board.h) e a diferenca entre as duas e grande — 4 na
+ * (BOARD_LVGL_LINHAS, em board.h) e a diferenca entre as duas e grande — 2 na
  * S3, 40 na C6 — por um motivo que parece invertido e nao e:
  *
  * na S3 o buffer pode nascer na PSRAM, e ai cada flush paga um buffer de rebote
@@ -175,7 +175,7 @@ static lv_display_t *iniciar_display(void)
              * (`Failed to allocate priv TX buffer`), e flush que falha deixa
              * o pixel velho na tela — indistinguível de corrupção.
              *
-             * Aqui o buffer nasce onde o DMA já pode ler: 480*8*2 = 7,7KB,
+             * Aqui o buffer nasce onde o DMA já pode ler: 480*ALTURA_BUFFER*2 bytes,
              * uma vez, no boot. Ou cabe e nunca mais falha, ou não sobe e a
              * gente sabe na hora. Buffer único pelo mesmo motivo — dois
              * dobrariam o custo fixo do recurso mais escasso da placa. */
@@ -829,6 +829,31 @@ static void copiar_str(char *dst, size_t n, const cJSON *o, const char *chave)
     }
 }
 
+static int interpretar_limites(const cJSON *lim, wisp_limit_t *bars)
+{
+    int count = 0;
+    const cJSON *it = NULL;
+    cJSON_ArrayForEach(it, lim) {
+        if (count >= 4) break;
+        wisp_limit_t *b = &bars[count];
+        copiar_str(b->provider, sizeof(b->provider), it, "pr");
+        copiar_str(b->label,    sizeof(b->label),    it, "l");
+        copiar_str(b->resets_in,    sizeof(b->resets_in),    it, "r");
+        copiar_str(b->severity, sizeof(b->severity), it, "s");
+        const cJSON *p = cJSON_GetObjectItemCaseSensitive(it, "p");
+        b->pct = cJSON_IsNumber(p) ? p->valueint : 0;
+        b->active = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(it, "a"));
+        /* O bridge manda -1 quando nao ha marca a desenhar (janela expirada,
+         * kind sem tamanho conhecido, reset ja passado). Chave ausente cai no
+         * mesmo -1, entao um bridge antigo simplesmente nao mostra a marca. */
+        const cJSON *e = cJSON_GetObjectItemCaseSensitive(it, "e");
+        b->elapsed_pct = cJSON_IsNumber(e) ? e->valueint : -1;
+        count++;
+    }
+
+    return count;
+}
+
 static bool interpretar(const char *json, wisp_data_t *d)
 {
     cJSON *raiz = cJSON_Parse(json);
@@ -847,6 +872,9 @@ static bool interpretar(const char *json, wisp_data_t *d)
         copiar_str(sx->detail, sizeof(sx->detail), it_s, "dt");
         copiar_str(sx->project, sizeof(sx->project), it_s, "pj");
         copiar_str(sx->model,  sizeof(sx->model),  it_s, "md");
+        copiar_str(sx->provider, sizeof(sx->provider), it_s, "pr");
+        /* Older bridges only publish Claude sessions. */
+        if (!sx->provider[0]) strcpy(sx->provider, "claude");
         const cJSON *a = cJSON_GetObjectItemCaseSensitive(it_s, "age");
         sx->age_s = cJSON_IsNumber(a) ? a->valueint : -1;
         d->session_count++;
@@ -881,24 +909,10 @@ static bool interpretar(const char *json, wisp_data_t *d)
         d->has_weather = d->condition[0] != '\0';
     }
 
-    d->limit_count = 0;
-    const cJSON *lim = cJSON_GetObjectItemCaseSensitive(raiz, "lim"), *it = NULL;
-    cJSON_ArrayForEach(it, lim) {
-        if (d->limit_count >= 4) break;
-        wisp_limit_t *b = &d->limits[d->limit_count];
-        copiar_str(b->label,    sizeof(b->label),    it, "l");
-        copiar_str(b->resets_in,    sizeof(b->resets_in),    it, "r");
-        copiar_str(b->severity, sizeof(b->severity), it, "s");
-        const cJSON *p = cJSON_GetObjectItemCaseSensitive(it, "p");
-        b->pct = cJSON_IsNumber(p) ? p->valueint : 0;
-        b->active = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(it, "a"));
-        /* O bridge manda -1 quando nao ha marca a desenhar (janela expirada,
-         * kind sem tamanho conhecido, reset ja passado). Chave ausente cai no
-         * mesmo -1, entao um bridge antigo simplesmente nao mostra a marca. */
-        const cJSON *e = cJSON_GetObjectItemCaseSensitive(it, "e");
-        b->elapsed_pct = cJSON_IsNumber(e) ? e->valueint : -1;
-        d->limit_count++;
-    }
+    d->limit_count = interpretar_limites(cJSON_GetObjectItemCaseSensitive(raiz, "lim"), d->limits);
+    d->extra_limit_count = interpretar_limites(cJSON_GetObjectItemCaseSensitive(raiz, "lim_extra"), d->extra_limits);
+    n = cJSON_GetObjectItemCaseSensitive(raiz, "lim_extra_age");
+    d->extra_limits_age_s = cJSON_IsNumber(n) ? n->valueint : -1;
 
     cJSON_Delete(raiz);
     return true;
@@ -1020,10 +1034,12 @@ static void tarefa_rede(void *arg)
          * DMA do display. Reportar periodicamente para flagrar vazamento ou
          * aperto antes que vire "Draw bitmap failed". */
         if (++voltas % 25 == 0) {
-            ESP_LOGI(TAG, "interna livre: %u (mín histórico %u) | PSRAM: %u | pilha rede sobrando: %u",
+            ESP_LOGI(TAG, "interna livre: %u (mín histórico %u) | PSRAM: %u | DMA livre/maior: %u/%u | pilha rede sobrando: %u",
                      (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                      (unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
                      (unsigned) heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                     (unsigned) heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
                      (unsigned) uxTaskGetStackHighWaterMark(NULL));
         }
 

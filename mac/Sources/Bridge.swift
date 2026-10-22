@@ -399,6 +399,12 @@ final class Bridge: ObservableObject {
     var barLabel: String {
         guard state.alive else { return "—" }
         guard let d = data else { return "…" }
+        if let groups = d.providers {
+            let labels = groups.filter { $0.peak >= 0 }.map {
+                "\($0.name) \($0.peak)%\($0.trustworthy ? "" : "~")"
+            }
+            if !labels.isEmpty { return labels.joined(separator: " · ") }
+        }
         if d.peak >= 0 { return "\(d.peak)%" }
         let active = d.sessions.count
         return active > 0 ? "\(active)" : "·"

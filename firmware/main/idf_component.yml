@@ -12,7 +12,9 @@ dependencies:
     rules:
       - if: "target == esp32s3"
   lvgl/lvgl:
-    version: "9.*"
+    # The asset converter rejects registry revisions such as 9.6.0~1.
+    # Keep both targets on the version used by the verified S3 build.
+    version: "9.5.0"
     public: true
   # Resolves "<mac>.local" — macOS announces that on its own, so the board
   # survives a DHCP address change without being reconfigured.

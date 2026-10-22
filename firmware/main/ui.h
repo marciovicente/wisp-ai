@@ -25,6 +25,7 @@ typedef enum {
 /* One subscription limit bar (comes from cachedUsageUtilization). */
 typedef struct {
     char  label[24];
+    char  provider[8];
     int   pct;
     char  resets_in[8];
     char  severity[10];
@@ -42,6 +43,7 @@ typedef struct {
     char         detail[40];   /* "Bash", "approve plan", "Deploy +1"… */
     char         project[28];
     char         model[24];
+    char         provider[8];
     int          age_s;
 } wisp_session_t;
 
@@ -52,6 +54,9 @@ typedef struct {
     wisp_limit_t   limits[4];
     int            limit_count;
     int            limits_age_s;     /* -1 = unavailable */
+    wisp_limit_t   extra_limits[4];
+    int            extra_limit_count;
+    int            extra_limits_age_s;
     int            battery_pct;      /* -1 = unknown */
     bool           battery_charging;
 

@@ -31,14 +31,16 @@ swiftc -O \
 
 echo "==> packaging"
 cp "$HERE/Info.plist" "$APP/Contents/Info.plist"
+cp -R "$HERE/Resources/providers" "$APP/Contents/Resources/providers"
 
 # A NEGATIVE list on purpose: we copy everything and exclude what is bench
 # tooling. With a positive list, every new module had to be remembered here —
 # and forgetting one is not a build error, just an app that starts and dies on
 # an import. That is exactly what happened with config.py.
-BENCH="provision_wifi.py install_hook.py capture_imu.py flash.py tools.py"
+BENCH="provision_wifi.py install_hook.py install_codex_hook.py capture_imu.py flash.py tools.py"
 for f in "$ROOT"/bridge/*.py; do
     name="$(basename "$f")"
+    case "$name" in test_*) continue ;; esac
     case " $BENCH " in *" $name "*) continue ;; esac
     cp "$f" "$APP/Contents/Resources/bridge/$name"
 done

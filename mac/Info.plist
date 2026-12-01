@@ -23,5 +23,9 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Wisp shows your next meeting on the desk board.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Wisp shows what Spotify is playing on the desk board, and the board's buttons control it.</string>
 </dict>
 </plist>

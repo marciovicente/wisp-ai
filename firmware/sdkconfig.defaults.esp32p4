@@ -1,0 +1,55 @@
+# Wisp — ESP32-P4-WIFI6-Touch-LCD-5 only.
+#
+# WHAT THE P4 CHANGES
+# -------------------
+# Dual-core RISC-V at 400MHz, 32MB of PSRAM in the package, and NO radio: WiFi
+# is the onboard ESP32-C6 over SDIO (esp_hosted + esp_wifi_remote, pinned in
+# main/idf_component.yml). The display is a 720x1280 MIPI-DSI LCD whose three
+# frame buffers live in PSRAM — memory is the one thing this board does not
+# fight over, the opposite of the S3 and the C6.
+#
+# Most values below match Waveshare's own rev3.x profile for this board
+# (examples/esp-idf/*/sdkconfig.defaults.rev3_x in their repository).
+
+# The chip on the bench reports "revision v3.2". IDF 5.5 builds for >= v3.0 by
+# default; spelled out because the two families are different silicon and an
+# image for the wrong one does not boot.
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n
+CONFIG_ESP32P4_REV_MIN_300=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y
+
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_SPEED_250M=y
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+CONFIG_CACHE_L2_CACHE_256KB=y
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
+
+# —— Internal RAM: the one thing this board CAN run out of ——
+#
+# 32MB of PSRAM, but only ~270KB of internal RAM is left for the heap once the
+# 256KB L2 cache and the static image take their share of the 768KB SRAM. And
+# esp_hosted allocates its SDIO receive buffer there, INTERNAL|DMA, on demand
+# (sdio_drv.c: MEM_ALLOC). Measured on the first boot with WiFi: 42KB internal
+# free after the UI came up, the board associated to the AP, and the C6's first
+# stream died in `assert failed: sdio_rx_get_buffer ... (*buf)` — reboot loop.
+#
+# Same cause as on the S3 (see its defaults): with LV_USE_CLIB_MALLOC every LVGL
+# object comes from plain malloc, which sends anything under 16KB to internal
+# RAM, and the single-screen layout has many more objects than the 480x480 one.
+# 128 bytes sends them to PSRAM too. lwIP's buffers follow, and LVGL's hot paths
+# leave IRAM: at 400MHz with a 256KB L2 cache they do not need it, the DMA does.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=128
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_LV_ATTRIBUTE_FAST_MEM_USE_IRAM=n
+
+# The P4's bootloader starts at 0x2000, not at 0x0 like the S3 and the C6. With
+# the partition table at 0x8000 — where every board keeps it, and where
+# provision_wifi.py counts on finding NVS right after, at 0x9000 — that leaves
+# 0x6000 bytes, and at the default INFO log level it measured 0x60c0: 192 over.
+# WARN drops the strings that pushed it past (Waveshare's profile does the
+# same). Moving the table instead would move NVS and break provisioning.
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+
+# The flash is a GigaDevice part (esptool: manufacturer 0xc8, device 0x4019,
+# 32MB). The shared defaults keep 16MB, which is all the partition table uses.
+CONFIG_SPI_FLASH_SUPPORT_GD_CHIP=y

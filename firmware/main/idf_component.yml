@@ -11,6 +11,28 @@ dependencies:
     version: "^2.0.1"
     rules:
       - if: "target == esp32s3"
+  # The P4 board's BSP: HX8394 over MIPI-DSI, GT911 touch, LEDC backlight, and
+  # the same esp_lvgl_adapter API as the S3 one — so main.c keeps calling the
+  # same bsp_* symbols. targets: [esp32p4].
+  waveshare/esp32_p4_wifi6_touch_lcd_5:
+    version: "^1.0.4"
+    rules:
+      - if: "target == esp32p4"
+  # The P4 has no radio: WiFi is the onboard ESP32-C6, reached over SDIO. These
+  # two make esp_wifi_* calls travel there, so main.c's WiFi code is unchanged.
+  #
+  # The ranges are NOT a free choice. The C6 ships with a fixed slave image, and
+  # Waveshare's own example pins the host line validated against it: for IDF
+  # below 6.0 (we are on 5.5), esp_wifi_remote 0.14.* and esp_hosted 1.4.*. A
+  # newer host against that slave builds fine and then fails on the wire.
+  espressif/esp_wifi_remote:
+    version: "0.14.*"
+    rules:
+      - if: "target == esp32p4"
+  espressif/esp_hosted:
+    version: "1.4.*"
+    rules:
+      - if: "target == esp32p4"
   lvgl/lvgl:
     # The asset converter rejects registry revisions such as 9.6.0~1.
     # Keep both targets on the version used by the verified S3 build.

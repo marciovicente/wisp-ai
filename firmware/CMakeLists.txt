@@ -1,5 +1,17 @@
 cmake_minimum_required(VERSION 3.16)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+
+# Um lock do component manager POR ALVO, menos o S3, que fica no nome de sempre
+# (é o que o CI constrói e publica).
+#
+# Com um arquivo só, cada build para outra placa reescrevia o dependencies.lock
+# do S3 com as dependências dela — BSP, drivers e o WiFi hosted do P4 — e o
+# próximo build do S3 resolvia tudo de novo. Com três placas isso virou ruído
+# permanente no git. A propriedade é documentada pelo IDF exatamente para isso.
+if(NOT IDF_TARGET STREQUAL "esp32s3")
+    idf_build_set_property(DEPENDENCIES_LOCK dependencies.lock.${IDF_TARGET})
+endif()
+
 project(wisp)
 
 # Packs the mascots into the `storage` partition (7MB, empty until now).

@@ -8,8 +8,9 @@
   A mascot that shows you what Claude Code and Codex are doing.
 </p>
 
-In your Mac's menu bar, and optionally on a small AMOLED screen sitting on your
-desk.
+In your Mac's menu bar, and optionally on a small screen sitting on your desk:
+a 2.16-inch AMOLED, or a 5-inch LCD that also shows the music playing, your
+next meeting, and lets you approve Claude Code's permission prompts with a tap.
 
 Every active Claude or Codex session becomes a little character with its own state:
 working, running a tool, waiting for your permission, asking you a question,
@@ -74,23 +75,85 @@ asks for your WiFi. The password is typed hidden and goes straight into the
 NVS partition along with the bridge token; it never passes through the source
 or through git.
 
-**You do not need ESP-IDF.** The binaries come ready from the GitHub release,
+**For the S3 board you do not need ESP-IDF.** Its binaries come ready from the GitHub release,
 and the two flashing tools (`esptool` and the NVS generator) are pulled from
 PyPI into a venv under `~/.wisp/tools` the first time — about 15MB, and they
 run on the Python 3.9 that macOS itself already ships. If you have a local
 build in `firmware/build/`, it uses yours instead of downloading.
 
-Building the firmware does require ESP-IDF 5.5 — but that only matters if you
-are going to change it. See [firmware/README.md](firmware/README.md).
+Building the firmware does require ESP-IDF 5.5 — which matters if you are going
+to change it, or if your board is the C6 or the P4 (below). See
+[firmware/README.md](firmware/README.md).
 
 ```bash
 ./flash.sh --no-wifi      # firmware only; provision later
 ./flash.sh --erase        # erase the flash first (board stuck in a boot loop)
 ```
 
-Hardware: **Waveshare ESP32-S3-Touch-AMOLED-2.16** (480×480, touch,
-accelerometer). Swiping sideways brings up the usage panel; turning the device
-rotates the image with it. It only speaks 2.4GHz WiFi.
+Hardware: three Waveshare boards, all of them 2.4GHz-only on WiFi.
+
+| board | screen | firmware |
+|---|---|---|
+| **ESP32-S3-Touch-AMOLED-2.16** | 480×480 AMOLED, touch, accelerometer | ready-made, from the release |
+| **ESP32-C6-Touch-AMOLED-2.16** | the same screen, on a RISC-V chip | built locally |
+| **ESP32-P4-WIFI6-Touch-LCD-5** | 5", 1280×720 IPS, touch, lying down | built locally |
+
+On the 2.16-inch boards, swiping sideways brings up the usage panel and turning
+the device rotates the image with it. The 5-inch board has no accelerometer: it
+lies in landscape with the USB cable on the right, and
+`bridge/provision_wifi.py --rotation 0|90|180|270` turns it.
+
+The release binary is built for the S3, and the C6 and the P4 are RISC-V, so
+for those two you build first; `./flash.sh` then flashes your build instead of
+downloading:
+
+```bash
+. ~/esp/esp-idf/export.sh
+cd firmware && idf.py set-target esp32p4 && idf.py build && cd ..   # or esp32c6
+./flash.sh
+```
+
+#### The 5-inch board
+
+Everything shares one screen: the mascot on the left, every limit in a column,
+the clock, the weather, your next meeting and the action buttons on the right,
+and the music along the bottom. The interface picks this layout from the screen
+size, never from the chip.
+
+- **Approve / Deny** for Claude Code's permission prompts, right on the board.
+  `bridge/install_hook.py` registers the hook (`~/.wisp/approve.sh`); a prompt
+  waits for a tap up to `approve_wait_s`, and only while the board is polling.
+  The request takes the music's place, so its buttons stay off for the first
+  0.8s — a tap already on its way to "next track" cannot approve anything.
+- **Music**: whatever macOS shows as Now Playing (Spotify, YouTube in the
+  browser, Apple Music, …), with previous / play-pause / next. Verified with
+  Spotify and with YouTube; Apple Music not yet. Since macOS 15.4 only
+  Apple-signed callers may read Now Playing, so the bridge reads it through a
+  small vendored adapter run by `/usr/bin/perl`
+  ([mac/vendor/mediaremote-adapter](mac/vendor/mediaremote-adapter)). If an
+  update closes that door, it falls back to Spotify through AppleScript (macOS
+  then asks once to let Wisp control Spotify).
+- **Terminal** (`>_`) brings forward the session that needs you — in Orca, its
+  exact tab — and lights up in the mascot's colour while a session is waiting.
+  **Lock** sleeps the display. **Caffeinate** (the cup) keeps the Mac awake
+  until tapped again; it ends with Wisp, never orphaned. Up to one more button
+  runs a command of yours.
+- **Next meeting** from Google Calendar, through each calendar's *secret*
+  iCal address, and from the Mac's Calendar (macOS asks once). The card turns
+  blue within the hour and amber in the last five minutes.
+
+All of it is set in `~/.wisp/config.json` (`"spotify"` is the music band,
+whatever is playing):
+
+```json
+"board_addons": ["clock", "weather", "spotify", "calendar"],
+"google_calendars": ["https://calendar.google.com/calendar/ical/.../private-.../basic.ics"],
+"macros": [{"label": "Tests", "cmd": "cd ~/git/app && make test"}],
+"approve_wait_s": 30
+```
+
+A secret iCal address is a password in URL form: keep it in that file (0600)
+and nowhere else.
 
 ## What it does on your machine
 
@@ -109,6 +172,10 @@ Transparency matters here, because the app reads local agent data:
 | copies the Codex hook | `~/.wisp/codex-hook.sh` | independent installation and removal |
 | flashing tools | `~/.wisp/tools/` | only if you flash the board |
 | runs a local server | `127.0.0.1:4666` | the board fetches state from here |
+| copies the approve hook | `~/.wisp/approve.sh` | Approve/Deny on the 5-inch board |
+| reads Now Playing | macOS MediaRemote, through `/usr/bin/perl` and the vendored adapter | the 5-inch board's music |
+| reads your calendars | Calendar (EventKit, asks once) and the addresses in `google_calendars` | the next meeting |
+| runs what you tap | `caffeinate`, Orca's CLI, your `macros` | the 5-inch board's buttons |
 
 The hooks are appended to yours, never written over them, and the file is
 copied first. `bridge/install_hook.py --dry-run` shows what would change;
@@ -116,7 +183,8 @@ copied first. `bridge/install_hook.py --dry-run` shows what would change;
 
 There is no telemetry and no server of ours. Agent events stay on your machine
 and local network. Outbound connections fetch the weather, discover your city
-at setup, and read subscription limits from Anthropic and Codex's service.
+at setup, read subscription limits from Anthropic and Codex's service, and
+fetch the Google calendars you list, if any.
 
 ### Enable Codex
 
@@ -279,8 +347,11 @@ first.
 
 The tests use synthetic events and an isolated HTTP server. They cover provider
 separation, quota expiry, retry/cache persistence, App Server process cleanup,
-stable main/extra pages, quota window selection and preserving existing hooks. Live Codex quota reads and
-the installed Mac bridge were also checked during development.
+stable main/extra pages, quota window selection and preserving existing hooks,
+plus the 5-inch board's extras: Now Playing and Spotify parsing and covers,
+the buttons, the permission hand-off, calendars and their recurrences. Live
+Codex quota reads and the installed Mac bridge were also checked during
+development.
 
 On 2026-10-22, both S3 and C6 firmware builds passed with LVGL pinned to
 9.5.0 (the asset converter rejects the registry's `9.6.0~1` version string).
@@ -306,6 +377,22 @@ The explicit count raised observed free DMA memory from about 1.6KB to 15.6KB
 final monitored stress run. The C6 was compiled, not flashed or tested on
 hardware in this run. The signed Mac app was rebuilt and installed, and its
 panel and floating previews regenerated.
+
+On 2026-11-30 the P4 5-inch board (ESP32-P4 revision v3.2) was backed up (32MB),
+flashed and run: display, the single-screen layout with live sessions, limits,
+clock and weather (photographed on the board), WiFi through the onboard C6,
+mDNS discovery and continuous polling (`board_age_s: 0`), with internal RAM
+holding at ~150KB free. The extras were then built and iterated on the board
+with the user: touch works (the Spotify play button started the music), the
+calendar reads Google through the secret iCal addresses, and a PPA hang that
+froze the screen was traced and fixed (see `firmware/components/esp_driver_ppa`).
+On 2026-12-01 a design critique reworked the layout (limits filling their
+column, one meaning per colour, the agent's state leading the glance), the
+music moved to macOS Now Playing, and YouTube was confirmed playing on the
+board. Approve/Deny has not met a real permission prompt yet, and the music
+buttons were not exercised through Now Playing. The S3 and C6 builds still
+pass, the S3 on the same pinned dependency versions as before; the bridge's
+69 tests pass.
 
 Provider artwork sources and the regeneration command are documented in
 [assets/providers/ATTRIBUTION.md](assets/providers/ATTRIBUTION.md).

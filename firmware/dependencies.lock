@@ -355,6 +355,6 @@ direct_dependencies:
 - lvgl/lvgl
 - waveshare/esp32_s3_touch_amoled_2_16
 - waveshare/qmi8658
-manifest_hash: 961b87b91c198a137c882755dd9c9ebfc9cc71d8ad31a5fa81a848cef7bcf40c
+manifest_hash: 332fcbcc98e426b3380bb6f202579208d57fd2dbea0405c18fc1a25e1891a892
 target: esp32s3
 version: 2.0.0

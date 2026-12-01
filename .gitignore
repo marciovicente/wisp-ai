@@ -1,6 +1,8 @@
 # Build output — rebuilt by ./install.sh and by idf.py build
 mac/build/
 firmware/build/
+# One build folder per board when switching between them (idf.py -B build.esp32p4 ...).
+firmware/build.*/
 
 # ESP-IDF's virtualenv (esptool and friends). It comes from ESP-IDF's own
 # installer, it is not ours, and it weighs 45MB.
@@ -29,3 +31,6 @@ config.json
 *.token
 
 .DS_Store
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

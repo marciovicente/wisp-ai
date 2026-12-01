@@ -28,6 +28,16 @@ SETTINGS = Path.home() / ".claude" / "settings.json"
 SOURCE = Path(__file__).resolve().parent / "hook.sh"
 DEST = Path.home() / ".wisp" / "hook.sh"
 
+# The second hook: answers permission prompts from the board's buttons. Kept
+# apart from hook.sh because it is the opposite kind — synchronous, its stdout
+# IS the decision. Timeout explicit and above approve.sh's own curl limit
+# (300s): Claude Code's default for a command hook is 600s. The bridge decides
+# how long it really waits (approve_wait_s in ~/.wisp/config.json).
+APPROVE_SOURCE = Path(__file__).resolve().parent / "approve.sh"
+APPROVE_DEST = Path.home() / ".wisp" / "approve.sh"
+APPROVE_EVENT = "PermissionRequest"
+APPROVE_TIMEOUT_S = 310
+
 # The events that feed the mascot's state machine.
 EVENTS = [
     "SessionStart",
@@ -66,10 +76,22 @@ def is_ours(group: dict) -> bool:
     return False
 
 
+def is_approve(group: dict) -> bool:
+    return any(str(h.get("command", "")).endswith(("/.wisp/approve.sh", "/bridge/approve.sh"))
+               for h in group.get("hooks", []))
+
+
+def approve_entry() -> dict:
+    return {"matcher": "",
+            "hooks": [{"type": "command", "command": str(APPROVE_DEST),
+                       "timeout": APPROVE_TIMEOUT_S}]}
+
+
 def install_script() -> None:
     DEST.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(SOURCE, DEST)
-    DEST.chmod(0o755)
+    for src, dst in ((SOURCE, DEST), (APPROVE_SOURCE, APPROVE_DEST)):
+        shutil.copy2(src, dst)
+        dst.chmod(0o755)
 
 
 def main() -> int:
@@ -121,6 +143,23 @@ def main() -> int:
             hooks[ev] = [g for g in groups if not is_ours(g)] + [entry()]
             migrated.append(ev)
 
+    # The approve hook, same rules: add, migrate an old one, or remove.
+    groups = hooks.setdefault(APPROVE_EVENT, [])
+    mine = [g for g in groups if is_approve(g)]
+    label = f"{APPROVE_EVENT} (approve)"
+    if args.remove:
+        if mine:
+            hooks[APPROVE_EVENT] = [g for g in groups if not is_approve(g)]
+            removed.append(label)
+    elif not mine:
+        groups.append(approve_entry())
+        added.append(label)
+    elif mine == [approve_entry()]:
+        skipped.append(label)
+    else:
+        hooks[APPROVE_EVENT] = [g for g in groups if not is_approve(g)] + [approve_entry()]
+        migrated.append(label)
+
     # Validate by serialising BEFORE writing anything.
     try:
         out = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
@@ -134,7 +173,14 @@ def main() -> int:
     if removed:   print(f"{'would remove' if args.dry_run else 'removed'} from: {', '.join(removed)}")
     if skipped:   print(f"already correct: {', '.join(skipped)}")
     if not (added or removed or migrated):
-        print("nothing to do.")
+        # The scripts are refreshed even so. Before, this returned straight
+        # away, and an edited hook.sh never reached ~/.wisp: settings.json
+        # pointed at the right path, holding yesterday's script.
+        if not args.dry_run and not args.remove:
+            install_script()
+            print(f"scripts refreshed: {DEST}, {APPROVE_DEST}")
+        else:
+            print("nothing to do.")
         return 0
 
     if args.dry_run:
@@ -147,6 +193,7 @@ def main() -> int:
 
     if args.remove:
         DEST.unlink(missing_ok=True)
+        APPROVE_DEST.unlink(missing_ok=True)
     else:
         install_script()
 

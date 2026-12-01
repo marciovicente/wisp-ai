@@ -45,6 +45,21 @@ for f in "$ROOT"/bridge/*.py; do
     cp "$f" "$APP/Contents/Resources/bridge/$name"
 done
 
+# The music card reads macOS's Now Playing. Since 15.4, MediaRemote answers
+# only callers signed com.apple.*, so the bridge loads this small framework into
+# /usr/bin/perl (mac/vendor/mediaremote-adapter/README.md). One clang call, no
+# cmake. Before signing: the signature has to seal it.
+echo "==> building the Now Playing adapter"
+AD="$HERE/vendor/mediaremote-adapter"
+mkdir -p "$APP/Contents/Resources/MediaRemoteAdapter.framework"
+clang -dynamiclib -fobjc-arc -fvisibility=default -target "$TARGET" \
+    -I "$AD/include" -I "$AD/src" \
+    "$AD"/src/adapter/*.m "$AD"/src/private/*.m "$AD"/src/utility/*.m \
+    -framework Foundation -framework AppKit -framework UniformTypeIdentifiers \
+    -o "$APP/Contents/Resources/MediaRemoteAdapter.framework/MediaRemoteAdapter" ||
+    { echo "!! the Now Playing adapter did not build (clang errors above)" >&2; exit 1; }
+cp "$AD/bin/mediaremote-adapter.pl" "$APP/Contents/Resources/mediaremote-adapter.pl"
+
 # Ad-hoc signature: without it macOS treats the app as damaged after the first
 # copy. It does not replace a developer signature, but it is enough to run on
 # your own machine.

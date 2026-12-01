@@ -104,12 +104,12 @@ def ask(port: str) -> dict:
     return {"ssid": ssid, "pass": password, "host": host, "token": token}
 
 
-def write(port: str, data: dict) -> int:
+def write(port: str, data: dict, rotation: "int | None" = None) -> int:
     # The board only does 2.4GHz. We cannot detect the band from here, so we
     # warn instead.
-    print("\nreminder: the board only connects to 2.4GHz (true of both the S3 and "
-          "the C6). If your network is 5GHz-only, the connection fails even "
-          "with the right password.")
+    print("\nreminder: the board only connects to 2.4GHz (true of every supported "
+          "board — on the P4 the radio is its onboard C6). If your network is "
+          "5GHz-only, the connection fails even with the right password.")
 
     tools.ensure()
 
@@ -132,6 +132,10 @@ def write(port: str, data: dict) -> int:
             w.writerow([NAMESPACE, "namespace", "", ""])
             for k, v in data.items():
                 w.writerow([k, "data", "string", v])
+            # Read by the firmware only where the image is rotated in software
+            # (the P4's DSI panel); the AMOLED boards follow their accelerometer.
+            if rotation is not None:
+                w.writerow(["rot", "data", "u16", rotation])
         os.chmod(csv, 0o600)
 
         print("\ngenerating the NVS partition…")
@@ -139,7 +143,12 @@ def write(port: str, data: dict) -> int:
                       check=True, capture_output=True, text=True)
 
         print(f"writing at {NVS_OFFSET}…")
-        tools.esptool("--chip", tools.chip(), "--port", port, "--after", "hard_reset",
+        # "auto", not tools.chip(): that one reads firmware/build/flasher_args.json,
+        # which describes whatever was BUILT last, not the board on the cable —
+        # with an S3 build lying around, provisioning a P4 or a C6 was refused.
+        # NVS is data, identical on every target, so letting esptool ask the
+        # chip is exactly right here.
+        tools.esptool("--chip", "auto", "--port", port, "--after", "hard_reset",
                       "write_flash", NVS_OFFSET, str(binary), check=True)
     except subprocess.CalledProcessError as exc:
         out = (exc.stderr or exc.stdout or "").strip()
@@ -156,8 +165,15 @@ def write(port: str, data: dict) -> int:
 
 
 def main() -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
+    ap.add_argument("--rotation", type=int, choices=(0, 90, 180, 270),
+                    help="screen rotation in degrees, for boards with no accelerometer "
+                         "(P4 5-inch: 90 or 270 lie it down, 0 or 180 stand it up). "
+                         "The AMOLED boards ignore it.")
+    args = ap.parse_args()
     port = tools.port()
-    return write(port, ask(port))
+    return write(port, ask(port), args.rotation)
 
 
 if __name__ == "__main__":

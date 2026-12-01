@@ -1,6 +1,6 @@
 /*
  * Wisp — mascote de status do Claude Code
- * ESP32-S3-Touch-AMOLED-2.16 (480x480, CO5300 QSPI, touch CST9220)
+ * Placas suportadas e o que muda entre elas: board.h.
  *
  * Fluxo: NVS (credenciais) -> WiFi -> mDNS resolve o Mac -> GET /state -> tela.
  *
@@ -49,6 +49,12 @@ static char s_host[64] = {0};      /* ex.: "Marcios-MacBook-Pro-6.local" */
 static char s_token[64] = {0};     /* segredo compartilhado com o bridge */
 static char s_ip[16]   = {0};      /* resolvido por mDNS */
 static wisp_data_t s_dados;
+/* So existem no painel unico (ui_single_screen): os extras que o bridge manda
+ * com ?dash=1 e a fila dos toques nos botoes. NULL nas placas de 480, que
+ * assim nao pagam um byte de RAM por eles. */
+static wisp_extras_t *s_extras = NULL;
+static QueueHandle_t s_acoes = NULL;
+#define ACAO_MAX 72        /* o maior corpo de /act: o de permissao, ~45 bytes */
 static esp_lcd_panel_handle_t s_painel = NULL;   /* guardado para rotacionar */
 static esp_lcd_touch_handle_t s_toque = NULL;    /* idem: gira junto com a tela */
 static bool s_pmic_ok = false;
@@ -133,16 +139,108 @@ static void arredondar_area(lv_event_t *e)
     a->y2 = ((a->y2 >> 1) << 1) + 1;
 }
 
-static lv_display_t *iniciar_display(void)
+/* Orientação da tela nas placas em que quem gira é o adapter (painel DSI, ver
+ * BOARD_PAINEL_DSI em board.h). Nas AMOLED a resposta é sempre 0: lá quem gira
+ * é o MADCTL, guiado pela IMU, e o adapter nem gira interface "OTHER".
+ *
+ * Fixa no boot porque o adapter não tem chamada para trocar depois — mudar
+ * pede reboot. Vem da NVS (chave "rot", em graus, gravada por
+ * `provision_wifi.py --rotation`); ausente ou fora de 0/90/180/270, vale o
+ * padrão da placa. */
+static esp_lv_adapter_rotation_t ler_rotacao(void)
+{
+    if (!BOARD_PAINEL_DSI) return ESP_LV_ADAPTER_ROTATE_0;
+    uint16_t graus = BOARD_ROTACAO_PADRAO;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u16(h, "rot", &graus);   /* ausente: fica o padrao */
+        nvs_close(h);
+    }
+    if (graus != 0 && graus != 90 && graus != 180 && graus != 270) {
+        ESP_LOGW(TAG, "rotacao %u na NVS nao existe — usando %d", graus, BOARD_ROTACAO_PADRAO);
+        graus = BOARD_ROTACAO_PADRAO;
+    }
+    return (esp_lv_adapter_rotation_t) graus;   /* o enum vale os proprios graus */
+}
+
+/* O touch acompanha a rotação feita pelo adapter — ele gira os pixels e NÃO
+ * mexe no touch, que continua lendo no referencial do painel (retrato).
+ *
+ * A tabela sai do mapeamento do próprio adapter (rotate_copy_strided_region):
+ * em ROTATE_90 o ponto lógico (x, y) vai para o físico (719 - y, x), então o
+ * dedo em (px, py) é o lógico (py, 720 - px). O esp_lcd_touch espelha ANTES de
+ * trocar os eixos, daí espelhar X e depois trocar. 270 é o espelho disso em Y, e
+ * 180 espelha os dois sem trocar. */
+static void toque_acompanha(esp_lv_adapter_rotation_t r, bsp_display_cfg_t *cfg)
+{
+    cfg->touch_flags.swap_xy  = (r == ESP_LV_ADAPTER_ROTATE_90 || r == ESP_LV_ADAPTER_ROTATE_270);
+    cfg->touch_flags.mirror_x = (r == ESP_LV_ADAPTER_ROTATE_90 || r == ESP_LV_ADAPTER_ROTATE_180);
+    cfg->touch_flags.mirror_y = (r == ESP_LV_ADAPTER_ROTATE_270 || r == ESP_LV_ADAPTER_ROTATE_180);
+}
+
+/* Realce de saturação para painéis que desbotam (BOARD_COR_SATURACAO, board.h).
+ *
+ * Uma tabela de 64K entradas, RGB565 -> RGB565, montada uma vez no boot (128KB
+ * de PSRAM). Cada área desenhada passa por ela no LV_EVENT_FLUSH_START — depois
+ * do LVGL renderizar, antes do adapter girar e copiar para o painel —, então
+ * cada pixel é tocado uma vez só, e com uma leitura de tabela.
+ *
+ * Saturação clássica: afasta cada canal da luminância pelo fator. Cinza, branco
+ * e preto ficam onde estão (canal = luminância), só a cor ganha força. */
+static uint16_t *s_realce;
+
+static void realcar_area(lv_event_t *e)
+{
+    lv_display_t *disp = (lv_display_t *) lv_event_get_target(e);
+    const lv_area_t *a = (const lv_area_t *) lv_event_get_param(e);
+    lv_draw_buf_t *buf = lv_display_get_buf_active(disp);
+    if (!buf || !a) return;
+    const int32_t w = lv_area_get_width(a), h = lv_area_get_height(a);
+    for (int32_t y = 0; y < h; y++) {
+        uint16_t *px = (uint16_t *) (buf->data + y * buf->header.stride);
+        for (int32_t x = 0; x < w; x++) px[x] = s_realce[px[x]];
+    }
+}
+
+static void instalar_realce(lv_display_t *disp, float fator)
+{
+    s_realce = heap_caps_malloc(65536 * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+    if (!s_realce) {
+        ESP_LOGW(TAG, "sem PSRAM para o realce de cor — segue sem");
+        return;
+    }
+    for (uint32_t c = 0; c < 65536; c++) {
+        float r = ((c >> 11) & 0x1F) * (255.0f / 31), g = ((c >> 5) & 0x3F) * (255.0f / 63),
+              b = (c & 0x1F) * (255.0f / 31);
+        const float lum = 0.299f * r + 0.587f * g + 0.114f * b;
+        r = lum + (r - lum) * fator;
+        g = lum + (g - lum) * fator;
+        b = lum + (b - lum) * fator;
+        r = r < 0 ? 0 : r > 255 ? 255 : r;
+        g = g < 0 ? 0 : g > 255 ? 255 : g;
+        b = b < 0 ? 0 : b > 255 ? 255 : b;
+        s_realce[c] = (uint16_t) ((((uint32_t) (r * 31 / 255 + 0.5f)) << 11) |
+                                  (((uint32_t) (g * 63 / 255 + 0.5f)) << 5) |
+                                  ((uint32_t) (b * 31 / 255 + 0.5f)));
+    }
+    lv_display_add_event_cb(disp, realcar_area, LV_EVENT_FLUSH_START, NULL);
+    ESP_LOGI(TAG, "realce de saturacao: %.2fx", (double) fator);
+}
+
+static lv_display_t *iniciar_display(esp_lv_adapter_rotation_t rotacao)
 {
     bsp_display_cfg_t cfg = {
         .lv_adapter_cfg  = ESP_LV_ADAPTER_DEFAULT_CONFIG(),
-        .rotation        = ESP_LV_ADAPTER_ROTATE_0,
-        .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE,
-        /* Espelhamento do touch: copiado do bsp_display_start(). Errar isso
-         * faz o toque cair no lugar errado da tela. */
+        .rotation        = rotacao,
+        /* Painel DSI só gira com frame buffers: com NONE o adapter recusa
+         * qualquer rotação. As AMOLED seguem em NONE, um buffer só. */
+        .tear_avoid_mode = BOARD_PAINEL_DSI ? ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL
+                                            : ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE,
+        /* Espelhamento do touch: copiado do bsp_display_start() da AMOLED. Errar
+         * isso faz o toque cair no lugar errado da tela. */
         .touch_flags = {.swap_xy = 1, .mirror_x = 0, .mirror_y = 1},
     };
+    if (BOARD_PAINEL_DSI) toque_acompanha(rotacao, &cfg);
     /* A pilha da task do LVGL tambem sai da RAM interna quando nao ha PSRAM.
      * Pedir PSRAM numa placa que nao tem faz o adapter falhar na criacao da
      * task, e o display nunca sobe. */
@@ -152,9 +250,7 @@ static lv_display_t *iniciar_display(void)
 
     esp_lcd_panel_handle_t painel = NULL;
     esp_lcd_panel_io_handle_t io = NULL;
-    const bsp_display_config_t hw = {
-        .max_transfer_sz = BSP_LCD_H_RES * ALTURA_BUFFER * 2,
-    };
+    const bsp_display_config_t hw = BOARD_DISPLAY_HW_CFG;
     if (bsp_display_new(&hw, &painel, &io) != ESP_OK) return NULL;
     s_painel = painel;   /* guardado para a rotação por hardware */
 
@@ -162,7 +258,8 @@ static lv_display_t *iniciar_display(void)
         .panel = painel,
         .panel_io = io,
         .profile = {
-            .interface             = ESP_LV_ADAPTER_PANEL_IF_OTHER,
+            .interface             = BOARD_PAINEL_DSI ? ESP_LV_ADAPTER_PANEL_IF_MIPI_DSI
+                                                      : ESP_LV_ADAPTER_PANEL_IF_OTHER,
             .rotation              = cfg.rotation,
             .hor_res               = BSP_LCD_H_RES,
             .ver_res               = BSP_LCD_V_RES,
@@ -178,8 +275,12 @@ static lv_display_t *iniciar_display(void)
              * Aqui o buffer nasce onde o DMA já pode ler: 480*ALTURA_BUFFER*2 bytes,
              * uma vez, no boot. Ou cabe e nunca mais falha, ou não sobe e a
              * gente sabe na hora. Buffer único pelo mesmo motivo — dois
-             * dobrariam o custo fixo do recurso mais escasso da placa. */
-            .use_psram             = false,
+             * dobrariam o custo fixo do recurso mais escasso da placa.
+             *
+             * No painel DSI vale o contrário: o adapter copia do buffer para o
+             * frame buffer (que ja e PSRAM) com o PPA, sem SPI e sem rebote, e
+             * a PSRAM de 32MB e justamente o recurso que sobra. */
+            .use_psram             = BOARD_PAINEL_DSI,
             .enable_ppa_accel      = false,
             .require_double_buffer = false,
         },
@@ -189,8 +290,14 @@ static lv_display_t *iniciar_display(void)
     if (!disp) return NULL;
 
     /* Rounder do CO5300: início par, fim ímpar. Copiado do BSP — sem isso o
-     * painel recebe áreas desalinhadas e o desenho sai corrompido. */
-    lv_display_add_event_cb(disp, arredondar_area, LV_EVENT_INVALIDATE_AREA, NULL);
+     * painel recebe áreas desalinhadas e o desenho sai corrompido. Exigência
+     * do controlador das AMOLED; o painel DSI não tem. */
+    if (!BOARD_PAINEL_DSI) {
+        lv_display_add_event_cb(disp, arredondar_area, LV_EVENT_INVALIDATE_AREA, NULL);
+    }
+    if (BOARD_COR_SATURACAO != 100) {
+        instalar_realce(disp, BOARD_COR_SATURACAO / 100.0f);
+    }
 
     esp_lcd_touch_handle_t toque = NULL;
     if (bsp_touch_new(&cfg, &toque) == ESP_OK && toque) {
@@ -203,6 +310,12 @@ static lv_display_t *iniciar_display(void)
     }
 
     bsp_display_brightness_init();
+    /* O que o "init" faz muda de BSP para BSP: nas AMOLED ele ja acende em 100%;
+     * no P4 ele so configura o PWM do backlight, com duty ZERO — tela preta com
+     * o firmware rodando, o mesmo sintoma de um port quebrado. O set explicito
+     * deixa as tres no mesmo estado, e roda antes do esp_lv_adapter_start(),
+     * quando ainda nao existe task do LVGL disputando o barramento. */
+    bsp_display_brightness_set(100);
     if (esp_lv_adapter_start() != ESP_OK) return NULL;
     return disp;
 }
@@ -425,6 +538,7 @@ static bool meio_apertado(void)
 
 static void entrada_em_pull_up(gpio_num_t pino)
 {
+    if (pino == GPIO_NUM_NC) return;   /* placa sem esse botao: 1ULL << -1 seria UB */
     gpio_config_t c = {
         .pin_bit_mask = 1ULL << pino,
         .mode = GPIO_MODE_INPUT,
@@ -854,10 +968,69 @@ static int interpretar_limites(const cJSON *lim, wisp_limit_t *bars)
     return count;
 }
 
-static bool interpretar(const char *json, wisp_data_t *d)
+static int inteiro(const cJSON *o, const char *chave, int padrao)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, chave);
+    return cJSON_IsNumber(v) ? v->valueint : padrao;
+}
+
+/* Os extras do painel unico. Objeto ausente = "nao tem" (Spotify fechado, sem
+ * reuniao, nenhum pedido de permissao): o bridge omite em vez de mandar vazio. */
+static void interpretar_extras(const cJSON *raiz, wisp_extras_t *x)
+{
+    const cJSON *it = NULL, *o;
+    x->addon_count = 0;
+    cJSON_ArrayForEach(it, cJSON_GetObjectItemCaseSensitive(raiz, "ad")) {
+        if (x->addon_count >= WISP_MAX_ADDONS) break;
+        if (cJSON_IsString(it) && it->valuestring)
+            snprintf(x->addons[x->addon_count++], sizeof(x->addons[0]), "%s", it->valuestring);
+    }
+    o = cJSON_GetObjectItemCaseSensitive(raiz, "sp");
+    x->has_spotify = cJSON_IsObject(o);
+    if (x->has_spotify) {
+        copiar_str(x->sp_title, sizeof(x->sp_title), o, "t");
+        copiar_str(x->sp_artist, sizeof(x->sp_artist), o, "a");
+        copiar_str(x->sp_art, sizeof(x->sp_art), o, "art");
+        x->sp_playing = inteiro(o, "p", 0) != 0;
+        x->sp_pos = inteiro(o, "pos", 0);
+        x->sp_dur = inteiro(o, "dur", 0);
+    }
+
+    o = cJSON_GetObjectItemCaseSensitive(raiz, "cal");
+    x->has_calendar = cJSON_IsObject(o);
+    if (x->has_calendar) {
+        copiar_str(x->cal_title, sizeof(x->cal_title), o, "t");
+        copiar_str(x->cal_at, sizeof(x->cal_at), o, "at");
+        copiar_str(x->cal_day, sizeof(x->cal_day), o, "w");
+        copiar_str(x->cal_err, sizeof(x->cal_err), o, "err");
+        x->cal_in = inteiro(o, "in", 0);
+    }
+
+    o = cJSON_GetObjectItemCaseSensitive(raiz, "perm");
+    x->has_perm = cJSON_IsObject(o);
+    if (x->has_perm) {
+        copiar_str(x->perm_id, sizeof(x->perm_id), o, "id");
+        copiar_str(x->perm_tool, sizeof(x->perm_tool), o, "tool");
+        copiar_str(x->perm_what, sizeof(x->perm_what), o, "what");
+        copiar_str(x->perm_project, sizeof(x->perm_project), o, "pj");
+        x->has_perm = x->perm_id[0] != '\0';
+    }
+
+    x->macro_count = 0;
+    cJSON_ArrayForEach(it, cJSON_GetObjectItemCaseSensitive(raiz, "mc")) {
+        if (x->macro_count >= WISP_MAX_MACROS) break;
+        copiar_str(x->macro_label[x->macro_count], sizeof(x->macro_label[0]), it, "l");
+        copiar_str(x->macro_status[x->macro_count], sizeof(x->macro_status[0]), it, "s");
+        copiar_str(x->macro_icon[x->macro_count], sizeof(x->macro_icon[0]), it, "ic");
+        x->macro_count++;
+    }
+}
+
+static bool interpretar(const char *json, wisp_data_t *d, wisp_extras_t *x)
 {
     cJSON *raiz = cJSON_Parse(json);
     if (!raiz) return false;
+    if (x) interpretar_extras(raiz, x);
 
     /* Uma sessao do Claude = um mascote. O bridge manda em "s", mais
      * recentes primeiro, ja limitado a WISP_MAX_SESSIONS. */
@@ -918,6 +1091,103 @@ static bool interpretar(const char *json, wisp_data_t *d)
     return true;
 }
 
+/* —— painel unico: botoes e capa ——
+ *
+ * O toque acontece na task do LVGL, que nao pode esperar rede: a tela travaria
+ * pelo tempo do HTTP. Ele so entra numa fila, e esta task — que ja fala com o
+ * bridge — despacha na volta seguinte do laco. */
+static void enfileirar_acao(const char *corpo)
+{
+    char item[ACAO_MAX];
+    snprintf(item, sizeof(item), "%s", corpo);
+    if (!s_acoes || xQueueSend(s_acoes, item, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "acao descartada (fila cheia): %s", corpo);
+    }
+}
+
+static void enviar_acao(const char *corpo)
+{
+    char url[64];
+    snprintf(url, sizeof(url), "http://%s:%d/act", s_ip, PORTA_BRIDGE);
+    esp_http_client_config_t cfg = {.url = url, .method = HTTP_METHOD_POST, .timeout_ms = 4000};
+    esp_http_client_handle_t cli = esp_http_client_init(&cfg);
+    esp_http_client_set_header(cli, "Content-Type", "application/json");
+    /* Sem token o bridge recusa SEMPRE, mesmo no modo de rede aberta: aprovar
+     * um comando nao e o mesmo que ler o consumo. */
+    if (s_token[0]) esp_http_client_set_header(cli, "X-Wisp-Token", s_token);
+    esp_http_client_set_post_field(cli, corpo, (int) strlen(corpo));
+    esp_err_t r = esp_http_client_perform(cli);
+    int status = esp_http_client_get_status_code(cli);
+    esp_http_client_cleanup(cli);
+    ESP_LOGI(TAG, "acao %s -> %s, status %d", corpo, esp_err_to_name(r), status);
+}
+
+/* A capa do Spotify vem crua, RGB565 128x128 = 32KB: o Mac ja reduziu e
+ * converteu, a placa so copia para a PSRAM. Dois buffers alternados, porque o
+ * LVGL pode estar desenhando a capa anterior enquanto a nova chega. */
+#define CAPA_LADO  WISP_COVER_SIZE
+#define CAPA_BYTES (CAPA_LADO * CAPA_LADO * 2)
+
+typedef struct { uint8_t *buf; int usado; } capa_t;
+
+static esp_err_t ao_http_capa(esp_http_client_event_t *e)
+{
+    if (e->event_id != HTTP_EVENT_ON_DATA) return ESP_OK;
+    capa_t *c = (capa_t *) e->user_data;
+    int cabe = CAPA_BYTES - c->usado;
+    int n = e->data_len < cabe ? e->data_len : cabe;
+    if (n > 0) {
+        memcpy(c->buf + c->usado, e->data, n);
+        c->usado += n;
+    }
+    return ESP_OK;
+}
+
+static void atualizar_capa(const char *id)
+{
+    static uint8_t *capas[2];
+    static int atual;
+    static char ult[sizeof(((wisp_extras_t *) 0)->sp_art)];
+    if (strcmp(id, ult) == 0) return;
+    /* Guardado ANTES de tentar: se a busca falhar, nao se insiste a cada 600ms
+     * numa capa que o bridge nao tem — a proxima faixa tenta de novo. */
+    snprintf(ult, sizeof(ult), "%s", id);
+    if (!id[0]) {
+        ui_set_cover(NULL, 0, 0);
+        return;
+    }
+    if (!capas[0]) {
+        capas[0] = heap_caps_malloc(CAPA_BYTES, MALLOC_CAP_SPIRAM);
+        capas[1] = heap_caps_malloc(CAPA_BYTES, MALLOC_CAP_SPIRAM);
+        if (!capas[0] || !capas[1]) {
+            ESP_LOGW(TAG, "sem PSRAM para a capa");
+            free(capas[0]);
+            free(capas[1]);
+            capas[0] = capas[1] = NULL;
+            return;
+        }
+    }
+    char url[80];
+    snprintf(url, sizeof(url), "http://%s:%d/art?id=%s", s_ip, PORTA_BRIDGE, id);
+    capa_t c = {.buf = capas[atual ^ 1], .usado = 0};
+    esp_http_client_config_t cfg = {
+        .url = url, .event_handler = ao_http_capa, .user_data = &c,
+        .timeout_ms = 4000, .method = HTTP_METHOD_GET,
+    };
+    esp_http_client_handle_t cli = esp_http_client_init(&cfg);
+    if (s_token[0]) esp_http_client_set_header(cli, "X-Wisp-Token", s_token);
+    esp_err_t r = esp_http_client_perform(cli);
+    int status = esp_http_client_get_status_code(cli);
+    esp_http_client_cleanup(cli);
+    if (r == ESP_OK && status == 200 && c.usado == CAPA_BYTES) {
+        atual ^= 1;
+        ui_set_cover(capas[atual], CAPA_LADO, CAPA_LADO);
+    } else {
+        ESP_LOGW(TAG, "capa %s nao veio (%s, status %d, %d bytes)",
+                 id, esp_err_to_name(r), status, c.usado);
+    }
+}
+
 static void tarefa_rede(void *arg)
 {
     char *buf = heap_caps_malloc(RESP_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -962,9 +1232,16 @@ static void tarefa_rede(void *arg)
          * query. Um POST separado so para isso dobraria o transito de rede
          * da placa para mandar um byte. */
         int n_url = snprintf(url, sizeof(url), "http://%s:%d/state", s_ip, PORTA_BRIDGE);
+        char sep = '?';
         if (s_bat_pct >= 0 && n_url > 0 && n_url < (int) sizeof(url)) {
-            snprintf(url + n_url, sizeof(url) - n_url, "?bat=%d&chg=%d",
-                     s_bat_pct, s_bat_carregando ? 1 : 0);
+            n_url += snprintf(url + n_url, sizeof(url) - n_url, "?bat=%d&chg=%d",
+                              s_bat_pct, s_bat_carregando ? 1 : 0);
+            sep = '&';
+        }
+        /* O painel unico pede os extras. As placas de 480 nao pedem, e o bridge
+         * segue mandando a elas o payload enxuto de sempre. */
+        if (s_extras && n_url > 0 && n_url < (int) sizeof(url)) {
+            snprintf(url + n_url, sizeof(url) - n_url, "%cdash=1", sep);
         }
         coleta_t c = {.buf = buf, .usado = 0};
         esp_http_client_config_t cfg = {
@@ -988,12 +1265,16 @@ static void tarefa_rede(void *arg)
 
         if (r == ESP_OK && status == 200 && c.usado > 0) {
             falhas = 0;
-            if (interpretar(buf, &s_dados)) {
+            if (interpretar(buf, &s_dados, s_extras)) {
                 /* Depois do interpretar: a bateria e medida aqui, nao vem do
                  * bridge, e nao pode ser sobrescrita pela resposta dele. */
                 s_dados.battery_pct = s_bat_pct;
                 s_dados.battery_charging = s_bat_carregando;
                 ui_update(&s_dados);
+                if (s_extras) {
+                    ui_update_extras(s_extras);
+                    atualizar_capa(s_extras->has_spotify ? s_extras->sp_art : "");
+                }
             }
         } else if (++falhas >= 5) {
             /* Cinco erros seguidos: o bridge caiu ou o IP mudou.
@@ -1043,7 +1324,17 @@ static void tarefa_rede(void *arg)
                      (unsigned) uxTaskGetStackHighWaterMark(NULL));
         }
 
-        vTaskDelay(pdMS_TO_TICKS(INTERVALO_MS));
+        /* A pausa entre consultas e tambem a espera por toques: um toque
+         * acorda a task na hora, vai para o bridge, e a consulta seguinte ja
+         * traz o efeito — sem esperar os 600ms inteiros. */
+        char acao[ACAO_MAX];
+        if (s_acoes) {
+            if (xQueueReceive(s_acoes, acao, pdMS_TO_TICKS(INTERVALO_MS)) == pdTRUE && s_ip[0]) {
+                enviar_acao(acao);
+            }
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(INTERVALO_MS));
+        }
     }
 }
 
@@ -1060,8 +1351,10 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(nv);
 
-    ESP_LOGI(TAG, "iniciando display (buffer de %d linhas)", ALTURA_BUFFER);
-    if (!iniciar_display()) {
+    const esp_lv_adapter_rotation_t rotacao = ler_rotacao();
+    ESP_LOGI(TAG, "iniciando display em %s (buffer de %d linhas, rotacao %d)",
+             BOARD_NOME, ALTURA_BUFFER, (int) rotacao);
+    if (!iniciar_display(rotacao)) {
         ESP_LOGE(TAG, "display não inicializou");
         return;
     }
@@ -1082,6 +1375,21 @@ void app_main(void)
     ui_create();
     bsp_display_unlock();
 
+    /* O painel unico ganha os extras e os botoes. A decisao ja foi tomada pelo
+     * ui_create, pelo tamanho da tela; aqui so se aloca o que ela pede — na
+     * PSRAM, e so nas placas que a tem de sobra. */
+    if (ui_single_screen()) {
+        s_extras = heap_caps_calloc(1, sizeof(*s_extras), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_acoes = xQueueCreate(4, ACAO_MAX);
+        if (s_extras && s_acoes) {
+            ui_on_action(enfileirar_acao);
+        } else {
+            ESP_LOGW(TAG, "sem memoria para os extras do painel unico");
+            free(s_extras);
+            s_extras = NULL;
+        }
+    }
+
     /* IMU depois do display: o BSP cria o barramento I2C durante o
      * bsp_touch_new(), então bsp_i2c_get_handle() só é válido a partir daqui. */
     s_imu_ok = iniciar_imu();
@@ -1097,7 +1405,9 @@ void app_main(void)
      * acontece igual no firmware sem PMIC nenhum (medido, 6/8 contra 4/8 em
      * 8 boots cada — indistinguivel). Nao havia o que otimizar aqui. */
     s_pmic_ok = pmic_start(bsp_i2c_get_handle());
-    xTaskCreate(tarefa_botoes, "botoes", 2560, NULL, 3, NULL);
+    if (BOARD_TEM_BOTOES) {
+        xTaskCreate(tarefa_botoes, "botoes", 2560, NULL, 3, NULL);
+    }
     if (s_imu_ok) {
         xTaskCreate(tarefa_orientacao, "orient", 3072, NULL, 3, NULL);
     }

@@ -8,7 +8,12 @@ Stdlib only — nothing to install.
 
 Endpoints
     POST /hook    <- Claude Code sends its events here
-    GET  /state   <- the board fetches state here (lean payload)
+    GET  /state   <- the board fetches state here (lean payload; ?dash=1 adds
+                     what only the single-screen board shows)
+    GET  /art     <- the current album cover, raw RGB565, for that board
+    POST /act     <- that board's buttons: approve/deny, music, macros
+    POST /perm    <- approve.sh holds a permission prompt here (local only)
+    POST /calendar<- the menu bar app's next meeting (local only)
     GET  /health  <- liveness
     GET  /debug   <- full state, for a human to inspect
 
@@ -22,6 +27,7 @@ Usage:
 # this, `str | None` is evaluated at definition time and blows up on 3.9.
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import secrets
@@ -29,6 +35,7 @@ import signal
 import sys
 import threading
 import time
+import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -41,6 +48,9 @@ import config   # noqa: E402
 import rolling  # noqa: E402
 import codex_limits  # noqa: E402
 import providers  # noqa: E402
+import nowplaying  # noqa: E402
+import macros  # noqa: E402
+import gcal  # noqa: E402
 
 PORT = 4666
 
@@ -177,7 +187,68 @@ def _local_ips() -> set:
 def _new_session() -> dict:
     return {"status": IDLE, "detail": "", "model": "", "project": "",
             "last_event": 0.0, "done_at": 0.0, "provider": "claude", "id": "",
-            "tools": {}}
+            "tools": {}, "app": "", "pane": ""}
+
+
+# Events that mean a pending permission prompt was answered somewhere else —
+# at the terminal. PreToolUse is NOT one of them: it fires before the prompt,
+# and arriving through an async hook it can land after the prompt registered.
+RESOLVES_PERM = {"UserPromptSubmit", "PostToolUse", "PostToolUseFailure",
+                 "Stop", "StopFailure", "SessionEnd", "Interrupt"}
+
+# What the single-screen board may show in its addons column, in this order
+# unless ~/.wisp/config.json says otherwise ("board_addons").
+ADDONS = ("clock", "weather", "spotify", "calendar")
+
+# A board that asked for ?dash=1 this recently can take a tap. Older than that,
+# nobody is looking at buttons, and holding a prompt would only delay it.
+BOARD_LIVE_S = 5.0
+
+
+def _board_text(value: str, size: int) -> str:
+    """Text for the board's extras: plain ASCII, accents folded (Diário ->
+    Diario), anything else as "?".
+
+    The board's Montserrat faces carry ASCII only — an accented letter is drawn
+    as an empty box. Calendar titles and song names are where that shows up
+    first, in Portuguese. Only the board-only fields go through here: the Mac
+    app draws accents fine and keeps them."""
+    folded = "".join(ch for ch in unicodedata.normalize("NFKD", str(value))
+                     if not unicodedata.combining(ch))
+    return folded.encode("ascii", "replace").decode("ascii")[:size]
+
+
+def _cal_entry(c: dict, now: float) -> dict:
+    """An event as the board's calendar card wants it: "at" HH:MM, "in"
+    minutes until it starts (negative = in progress, minutes left), "w" = ""
+    today, "tomorrow", or a weekday."""
+    if c["start"] > now:
+        mins = int((c["start"] - now + 59) // 60)
+    else:
+        mins = -int((c["end"] - now + 59) // 60)
+    start = time.localtime(c["start"])
+    days = (datetime.date(*start[:3]) - datetime.date(*time.localtime(now)[:3])).days
+    word = "" if days <= 0 else "tomorrow" if days == 1 else time.strftime("%a", start)
+    return {"t": _board_text(c["t"], 39), "at": time.strftime("%H:%M", start),
+            "in": mins, "w": word}
+
+
+def _perm_summary(tool: str, tool_input, cwd: str) -> str:
+    """One line for the board saying WHAT is being allowed, not just which tool."""
+    ti = tool_input if isinstance(tool_input, dict) else {}
+    if tool == "Bash":
+        what = ti.get("command") or ""
+    elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit", "Read"):
+        what = str(ti.get("file_path") or ti.get("notebook_path") or "")
+        if cwd and what.startswith(cwd.rstrip("/") + "/"):
+            what = what[len(cwd.rstrip("/")) + 1:]
+    elif tool == "WebFetch":
+        what = ti.get("url") or ""
+    elif tool == "WebSearch":
+        what = ti.get("query") or ""
+    else:
+        what = ti.get("description") or ti.get("prompt") or ""
+    return _wire_text(" ".join(str(what).split()), 71)
 
 
 def _wire_text(value: str, size: int) -> str:
@@ -230,8 +301,17 @@ class State:
         # own — a demo mode left running becomes a lie on the screen.
         self.parade_until = 0.0
         self.parade_secs = 10.0
+        # Permission prompts held for the board (id -> entry), see wait_board().
+        self.perms = {}
+        # When a board last asked for the single-screen payload.
+        self.board_dash_at = 0.0
+        # The next meeting, as the menu bar app read it from the Calendar, and
+        # why there is none when the app cannot read it ("access").
+        self.cal = None
+        self.cal_err = ""
+        self.cal_at = 0.0
 
-    def apply(self, payload: dict, provider: str = "claude") -> None:
+    def apply(self, payload: dict, provider: str = "claude", app: str = "", pane: str = "") -> None:
         """Translate provider hooks without letting sessions overwrite each other."""
         if not isinstance(payload, dict) or provider not in providers.NAMES:
             return
@@ -253,6 +333,16 @@ class State:
             ss = self.sessions.setdefault(sid, _new_session())
             ss["provider"], ss["id"] = provider, sid
             ss["last_event"] = now
+            if app:
+                ss["app"] = app
+            if pane:
+                ss["pane"] = pane
+
+            if ev in RESOLVES_PERM:
+                # Answered at the terminal: release the held hook, no decision.
+                for e in self.perms.values():
+                    if e["sid"] == sid:
+                        e["ev"].set()
 
             cwd = payload.get("cwd")
             if isinstance(cwd, str) and cwd:
@@ -474,9 +564,133 @@ class State:
                 print(f"[usage] failed: {exc}", file=sys.stderr)
             time.sleep(USAGE_REFRESH_S)
 
+    # —— the single-screen board's extras ——
+
+    def wait_board(self, payload: dict) -> dict:
+        """
+        Holds a Claude Code permission prompt until the board answers.
+
+        Returns the hookSpecificOutput approve.sh prints, or {} for "no
+        decision" — which lets the normal prompt carry on. {} comes back at once
+        when no board is polling for buttons: holding a prompt nobody can see
+        would only delay it.
+
+        The wait never holds the lock: the board's /state polls, and the very
+        tap that ends this wait, need it.
+        """
+        sid = payload.get("session_id")
+        if not isinstance(sid, str) or not sid:
+            return {}
+        cwd = str(payload.get("cwd") or "")
+        tool = str(payload.get("tool_name") or "tool")
+        now = time.time()
+        with self.lock:
+            if now - self.board_dash_at > BOARD_LIVE_S:
+                return {}
+            pid = secrets.token_urlsafe(9)
+            entry = {"id": pid, "sid": f"claude:{sid}", "at": now,
+                     "tool": _wire_text(tool, 19),
+                     "what": _perm_summary(tool, payload.get("tool_input"), cwd),
+                     "pj": _wire_text(cwd.rstrip("/").split("/")[-1], 27),
+                     "ev": threading.Event(), "ok": None}
+            self.perms[pid] = entry
+        wait = float(config.read().get("approve_wait_s") or 30)
+        entry["ev"].wait(max(1.0, min(wait, 290.0)))
+        with self.lock:
+            self.perms.pop(pid, None)
+        if entry["ok"] is None:
+            return {}
+        decision = {"behavior": "allow"} if entry["ok"] else \
+                   {"behavior": "deny", "message": "Denied from the Wisp board."}
+        return {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                                       "decision": decision}}
+
+    def decide(self, pid: str, ok: bool) -> bool:
+        with self.lock:
+            e = self.perms.get(pid)
+            if not e or e["ok"] is not None:
+                return False
+            e["ok"] = bool(ok)
+        e["ev"].set()
+        return True
+
+    def set_calendar(self, payload: dict) -> None:
+        ev, err = None, str(payload.get("err") or "")[:15]
+        try:
+            if not err and payload.get("start") is not None:
+                ev = {"t": str(payload.get("t") or ""), "start": float(payload["start"]),
+                      "end": float(payload.get("end") or payload["start"])}
+        except (TypeError, ValueError):
+            ev = None
+        with self.lock:
+            self.cal, self.cal_err, self.cal_at = ev, err, time.time()
+
+    def calendar(self) -> dict | None:
+        """
+        The board's calendar card. None = the feed works and there is nothing
+        in the next 24 hours. Otherwise either the event — "in" = minutes until
+        it starts, negative = in progress (minutes left); "w" = "" today,
+        "tomorrow", or a weekday — or {"err": ...} saying WHY there is none to
+        show: "access" (the app may not read the Calendar) or "off" (nothing
+        from the app for 15 min; it publishes every minute).
+
+        "No meetings" on the screen used to cover all three. A card that says
+        you are free when it simply cannot see is worse than no card.
+        """
+        with self.lock:
+            c, err, at = self.cal, self.cal_err, self.cal_at
+        now = time.time()
+        # Two sources: the Mac's Calendar (through the app) and Google (the
+        # secret iCal address, gcal.py). The board shows the earliest of both.
+        g_conf, g_ok, g_next = GCAL.snapshot(now)
+        app_ok = bool(at) and now - at <= 900 and not err
+        found = [e for e in ([c] if app_ok and c else []) + ([g_next] if g_next else [])
+                 if e["end"] > now]
+        if found:
+            return _cal_entry(min(found, key=lambda e: e["start"]), now)
+        if g_conf:
+            # With Google configured, the Mac's silence or missing permission is
+            # beside the point; only Google failing is worth saying.
+            return None if g_ok else {"err": "google"}
+        if not at or now - at > 900:
+            return {"err": "off"}
+        if err:
+            return {"err": err}
+        return None
+
+    def _active(self) -> dict:
+        """The session that needs you, else the most recent one."""
+        with self.lock:
+            alive = sorted(self.sessions.values(), key=lambda v: -v["last_event"])
+            for v in alive:
+                if v["status"] in (WAITING, ASKING):
+                    return dict(v)
+            return dict(alive[0]) if alive else {}
+
+    def addons(self) -> dict:
+        wanted = config.read().get("board_addons") or list(ADDONS)
+        out = {"ad": [a for a in wanted if a in ADDONS][:len(ADDONS)],
+               "mc": MACROS.snapshot()}
+        if (sp := MUSIC.snapshot()):
+            out["sp"] = {**sp, "t": _board_text(sp["t"], 47), "a": _board_text(sp["a"], 39)}
+        if (cal := self.calendar()):
+            out["cal"] = cal
+        with self.lock:
+            pending = sorted(self.perms.values(), key=lambda e: e["at"])
+            if pending:
+                e = pending[0]
+                out["perm"] = {"id": e["id"], "tool": _board_text(e["tool"], 19),
+                               "what": _board_text(e["what"], 71), "pj": _board_text(e["pj"], 27)}
+        return out
+
 
 STATE = State()
 WEATHER = weather.Weather()
+# macOS's Now Playing; Spotify through AppleScript when it cannot (nowplaying.py).
+MUSIC = nowplaying.NowPlaying()
+GCAL = gcal.GoogleCalendar()
+# Rebuilt from config.json in main(); built-ins only until then (and in tests).
+MACROS = macros.Macros()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -504,10 +718,12 @@ class Handler(BaseHTTPRequestHandler):
         """
         if self._local():
             return True
-        cfg = config.read()
-        if not cfg.get("require_token"):
+        if not config.read().get("require_token"):
             return True   # explicitly open mode (board on old firmware)
-        expected = cfg.get("token") or ""
+        return self._token_ok()
+
+    def _token_ok(self) -> bool:
+        expected = config.read().get("token") or ""
         given = self.headers.get("X-Wisp-Token") or ""
         if not given:
             # ?t= exists so you can test from a browser.
@@ -515,6 +731,14 @@ class Handler(BaseHTTPRequestHandler):
         # compare_digest: constant-time comparison, so the token does not leak
         # character by character through response timing.
         return bool(expected) and secrets.compare_digest(given, expected)
+
+    def _json_body(self) -> dict:
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+            return body if isinstance(body, dict) else {}
+        except (ValueError, json.JSONDecodeError):
+            return {}
 
     def do_GET(self):
         route = urlparse(self.path).path
@@ -544,12 +768,16 @@ class Handler(BaseHTTPRequestHandler):
             # it was alive when it was really just me knocking. A diagnostic
             # that lies is worse than no diagnostic.
             ip = self.client_address[0]
+            q = parse_qs(urlparse(self.path).query)
+            # The single-screen board asks for its extras. The 480x480 ones do
+            # not, and keep getting the lean payload their RAM budget was
+            # measured against.
+            dash = q.get("dash") == ["1"]
             if not self._local() and ip not in _local_ips():
                 # The charge rides along on this same request, as a query. We
                 # only accept it from something we already recognise as the
                 # board, for the same reason as the block above: a number
                 # planted by another machine would become a false diagnostic.
-                q = parse_qs(urlparse(self.path).query)
                 bat = chg = None
                 try:
                     if "bat" in q:
@@ -566,11 +794,32 @@ class Handler(BaseHTTPRequestHandler):
                 with STATE.lock:
                     STATE.board_ip = ip
                     STATE.board_at = time.time()
-                    if bat is not None:
+                    if "bat" not in q:
+                        # A board with no battery gauge (the P4 has no PMIC)
+                        # never sends one. Keeping the last value would show
+                        # the PREVIOUS board's charge on a board without a cell.
+                        STATE.board_bat = -1
+                    elif bat is not None:
                         STATE.board_bat = bat
                     if chg is not None:
                         STATE.board_bat_chg = chg
-            self._send(200, STATE.snapshot())
+                    if dash:
+                        STATE.board_dash_at = STATE.board_at
+            snap = STATE.snapshot()
+            if dash:
+                snap.update(STATE.addons())
+            self._send(200, snap)
+        elif route == "/art":
+            # The cover the payload's sp.art names, as raw RGB565 bytes.
+            art = MUSIC.cover((parse_qs(urlparse(self.path).query).get("id") or [""])[0])
+            if art is None:
+                self._send(404, {"error": "no art"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(art)))
+            self.end_headers()
+            self.wfile.write(art)
         elif route == "/app":
             # Menu bar app payload. Kept apart from /state on purpose: the
             # board should not carry bytes that only matter to the Mac.
@@ -582,6 +831,7 @@ class Handler(BaseHTTPRequestHandler):
                 board_ip, board_at = STATE.board_ip, STATE.board_at
                 board_bat = STATE.board_bat
                 board_bat_chg = STATE.board_bat_chg
+                board_dash = now - STATE.board_dash_at < 60
                 tasks_done = STATE.tasks_done
                 started, events = STATE.started_at, STATE.events_seen
                 total = STATE.usage.get("total", {})
@@ -596,6 +846,7 @@ class Handler(BaseHTTPRequestHandler):
                 # -1 = the board never reported a charge
                 "board_bat": board_bat,
                 "board_bat_chg": board_bat_chg,
+                "board_dash": board_dash,
                 "tasks_done": tasks_done,
                 "sessions": snap["s"],
                 # Legacy fields remain Claude-only, including its refresh trigger.
@@ -623,6 +874,11 @@ class Handler(BaseHTTPRequestHandler):
                     "events_seen": STATE.events_seen,
                     "usage_total": STATE.usage.get("total"),
                     "by_model": STATE.usage.get("by_model"),
+                    "calendar": {"event": STATE.cal, "err": STATE.cal_err,
+                                 "age_s": int(time.time() - STATE.cal_at) if STATE.cal_at else -1,
+                                 "google": dict(zip(("configured", "ok", "next"),
+                                                    GCAL.snapshot(time.time())))},
+                    "music": MUSIC.status(),
                 })
         else:
             self._send(404, {"error": "not found"})
@@ -665,15 +921,60 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True})
             return
 
+        if route == "/act":
+            # The board's buttons act on this Mac. The token is required from
+            # outside ALWAYS, even in the explicitly open mode: reading usage
+            # is one thing, approving a command or running a macro is another.
+            if not self._local() and not self._token_ok():
+                self._send(401, {"error": "token"})
+                return
+            body = self._json_body()
+            a = body.get("a")
+            if a == "perm":
+                ok = STATE.decide(str(body.get("id") or ""), body.get("ok") is True)
+            elif a == "sp":
+                ok = MUSIC.control(str(body.get("c") or ""))
+            elif a == "mc":
+                try:
+                    active = STATE._active()
+                    ok = MACROS.run(int(body.get("i", -1)), active.get("app") or "",
+                                    active.get("pane") or "")
+                except (TypeError, ValueError):
+                    ok = False
+            else:
+                ok = False
+            self._send(200 if ok else 400, {"ok": ok})
+            return
+
+        if route in ("/perm", "/calendar"):
+            # From this machine only: approve.sh and the menu bar app.
+            if not self._local():
+                self._send(403, {"error": "local only"})
+                return
+            if route == "/calendar":
+                STATE.set_calendar(self._json_body())
+                self._send(200, {"ok": True})
+                return
+            decision = STATE.wait_board(self._json_body())
+            # An EMPTY body is how approve.sh says "no decision".
+            raw = json.dumps(decision).encode() if decision else b""
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
         if route not in ("/hook", "/hook/claude", "/hook/codex"):
             self._send(404, {"error": "not found"})
             return
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-            payload = json.loads(self.rfile.read(n) or b"{}")
-        except (ValueError, json.JSONDecodeError):
-            payload = {}
-        STATE.apply(payload, "codex" if route == "/hook/codex" else "claude")
+        payload = self._json_body()
+        q = parse_qs(urlparse(self.path).query)
+        app = (q.get("app") or [""])[0]
+        pane = (q.get("pane") or [""])[0]
+        STATE.apply(payload, "codex" if route == "/hook/codex" else "claude",
+                    app if macros.is_bundle_id(app) else "",
+                    pane if macros.is_pane(pane) else "")
         # Empty response: the hook must not influence Claude in any way.
         self._send(200, {})
 
@@ -692,6 +993,7 @@ def _shutdown(signum=None, frame=None):
     """
     announce.stop()
     STATE.codex.stop()
+    MUSIC.stop()
     sys.stdout.flush()
     sys.stderr.flush()
     # os._exit and not sys.exit: this same code is called from the thread that
@@ -740,6 +1042,10 @@ def main():
     threading.Thread(target=STATE.refresh_usage, daemon=True).start()
     STATE.codex.start()
     WEATHER.start()
+    global MACROS
+    MACROS = macros.Macros(cfg.get("macros"))
+    MUSIC.start()
+    GCAL.start()
     # Announce the bridge under a fixed name, so the board does not depend on
     # the Mac's hostname (which macOS renames on its own on a conflict).
     announce.start(port)

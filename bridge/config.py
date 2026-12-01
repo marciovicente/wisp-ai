@@ -46,6 +46,25 @@ DEFAULTS = {
     # Old hostnames to republish over mDNS, so already-flashed boards keep
     # finding the bridge after macOS renames the machine.
     "legacy_hostnames": [],
+
+    # The single-screen board (P4): which addons its right column shows, top
+    # to bottom — any of clock, weather, spotify, calendar.
+    "board_addons": ["clock", "weather", "spotify", "calendar"],
+
+    # Extra board buttons after the built-in Terminal and Lock, as shell
+    # commands: [{"label": "Tests", "cmd": "cd ~/git/app && make test"}].
+    # Up to two. The board only ever sends which button; the command is here.
+    "macros": [],
+
+    # How long a permission prompt waits for a tap on the board before the
+    # normal prompt takes over. Only applies while that board is polling.
+    "approve_wait_s": 30,
+
+    # Google calendars for the board's calendar card, as their SECRET iCal
+    # addresses (Google Calendar > Settings > your calendar > Integrate
+    # calendar > "Secret address in iCal format"). Each is a password in URL
+    # form; it stays in this 0600 file. See gcal.py.
+    "google_calendars": [],
 }
 
 

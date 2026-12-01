@@ -1,4 +1,4 @@
-# Firmware — Waveshare ESP32-S3-Touch-AMOLED-2.16 (and the C6 sister board)
+# Firmware — Waveshare ESP32-S3-Touch-AMOLED-2.16 (plus the C6 sister board and the P4 5-inch)
 
 The board is optional. The menu bar app works on its own; this is for putting
 the mascot on a little screen on your desk.
@@ -184,12 +184,12 @@ Board differences live in `main/board.h` and nowhere else: pins, memory, how a
 sensor is mounted. `main.c` and `ui.c` have no `#if CONFIG_IDF_TARGET_*` in
 them.
 
-That split exists for a reason beyond tidiness. The two boards share the same
-480x480 panel, so nothing about the interface depends on the chip — but while
-each difference lived where it showed up, interface changes kept getting tied
-to a target, and the same improvement had to be made twice or existed on only
-one board. Layout, fonts and colours are common code; only hardware facts are
-per-board.
+That split exists for a reason beyond tidiness. While each difference lived
+where it showed up, interface changes kept getting tied to a target, and the
+same improvement had to be made twice or existed on only one board. Layout,
+fonts and colours are common code; only hardware facts are per-board. Where the
+SPACE differs — the P4's 1280x720 against 480x480 — `ui.c` decides by the canvas
+size LVGL reports, not by the chip.
 
 Reading the middle button is the one behavioural difference the header carries,
 through `BOARD_BTN_MEIO_VIA_PMIC`: three GPIOs on the S3 (the middle one at
@@ -197,11 +197,113 @@ inverted polarity — it rests at 0 and rises), an interrupt bit on the C6.
 
 ### Editing sdkconfig
 
-`sdkconfig.defaults` holds what both boards share; `sdkconfig.defaults.esp32s3`
-and `sdkconfig.defaults.esp32c6` hold the rest. ESP-IDF applies the pair
+`sdkconfig.defaults` holds what every board shares; `sdkconfig.defaults.esp32s3`,
+`.esp32c6` and `.esp32p4` hold the rest. ESP-IDF applies the pair
 automatically. The split is not cosmetic: `CONFIG_SPIRAM` and the
 `ESP32S3_*_CACHE` options do not exist in the C6's Kconfig at all.
 
 If you edit any of those files after the first build, **delete `sdkconfig`** —
 IDF does not reapply defaults over an existing one, and the change looks like
 it was ignored.
+
+
+## The P4 board
+
+**ESP32-P4-WIFI6-Touch-LCD-5** — ESP32-P4 (revision v3.2 on the bench; dual-core
+RISC-V at 400MHz, 32MB of PSRAM in the package), 32MB GigaDevice flash, HX8394
+LCD 720×1280 over two-lane MIPI-DSI, GT911 touch, and an ESP32-C6 coprocessor
+for WiFi over SDIO. No IMU, no PMIC, no battery, no general-purpose button. USB
+goes through a CH343 serial chip, so it shows up as `/dev/cu.usbmodem*` like the
+others, but RTS resets it cleanly.
+
+```bash
+idf.py set-target esp32p4
+idf.py build
+```
+
+Same as the C6: no release to download, you build locally. Back up the factory
+image first — it is 32MB here:
+
+```bash
+esptool.py --chip esp32p4 -p /dev/cu.usbmodem* read_flash 0 0x2000000 backup/waveshare-p4-lcd5-factory-32MB.bin
+```
+
+### What it shows
+
+One screen instead of two pages, laid out with the user on the bench:
+
+```
++-------------+--------------+--------------+
+|   mascot    |    limits    |  clock       |
+|   480x480   |  (up to 4)   |  weather     |
+|             |              |  next meeting|
+|             |   freshness  |  [>_][lock][cup]
++-------------+--------------+--------------+
+| [cover] song / artist / progress   [<<] [>||] [>>] |  <- or Approve / Deny
++-------------------------------------------------+
+```
+
+The mascot sits in a 480×480 frame — the same size as the AMOLED screens, so its
+whole layout is literally the same code. The limits show main and extra
+together, nothing to swipe. The right column carries the addons the bridge lists
+in `board_addons` (clock, weather, calendar), and the action buttons under them:
+Terminal (`>_`, switches Orca to the session's own tab), Lock (sleeps the
+display) and caffeinate (the cup — purple and steaming while the Mac is held
+awake). The bottom band is the music — whatever macOS shows as Now Playing,
+Spotify or YouTube alike — wide, with big buttons; when Claude Code
+asks for a permission, the request takes the band with Approve and Deny, and
+gives it back once answered. Clock and weather are always visible, which is why
+this layout has no rest mode.
+
+Which layout a board gets is decided in `ui_create()` by the canvas size, not
+by the chip: anything with room for the 480 frame, two columns and the band
+gets the single screen. Its extras come from the bridge only when the board
+asks with `?dash=1`, so the 480x480 boards keep their lean payload.
+
+### What differs, and why
+
+**Rotation happens in software, once, at boot.** A DSI panel in video mode has
+no MADCTL that swaps rows and columns, so the S3's trick is not available.
+Instead `esp_lvgl_adapter` copies each rendered area into three PSRAM frame
+buffers through the PPA, rotated (`TRIPLE_PARTIAL`: with `NONE` it refuses any
+rotation), and LVGL is born 1280×720. The adapter cannot change rotation
+afterwards, so it comes from NVS — `provision_wifi.py --rotation N`, default 90,
+which is landscape with the USB cable on the right (checked on the bench). The
+adapter does not rotate touch, so `main.c` derives the GT911's swap/mirror flags
+from the same table the adapter uses — verified on the bench: the Spotify play
+button works.
+
+**The PPA's rotation is replaced by the CPU's.** With the single screen busy
+enough (a progress bar redrawing every second), the PPA hung inside a rotation
+and the screen froze for good — no crash, no reboot, the board simply stopped
+polling. Espressif's patch for that (`bypass_mb_order`) stopped the hang but
+then the rotated areas never reached the frame buffer. `components/esp_driver_ppa`
+overrides IDF's driver and does that one operation on the CPU; its README has
+the measurements.
+
+**The LCD gets a saturation boost.** The same RGB that is vivid on the AMOLED
+comes out washed on this IPS panel. `BOARD_COR_SATURACAO` (140%) is applied
+through a 64K-entry RGB565 lookup table on every flushed area; greys, white and
+black do not move.
+
+**WiFi is the C6.** `esp_hosted` + `esp_wifi_remote` forward every `esp_wifi_*`
+call over SDIO, so `main.c`'s WiFi code is untouched. The versions are pinned to
+what Waveshare validated against the slave image the C6 ships with (1.4.* and
+0.14.* for IDF below 6.0). The SDIO pins are esp_hosted's defaults for the P4
+— CLK 18, CMD 19, D0–D3 14–17, slave reset 54, 4-bit at 40MHz — confirmed in the
+boot log rather than assumed.
+
+**Internal RAM is the constraint, not PSRAM.** About 270KB of internal heap
+remain after the 256KB L2 cache, and esp_hosted takes its receive buffers from
+there (internal + DMA). The P4 defaults push LVGL's objects and lwIP to PSRAM
+and take LVGL out of IRAM; without that the board associated to the AP and then
+died in `sdio_rx_get_buffer`.
+
+**The bootloader starts at 0x2000**, so it has 0x6000 bytes before the
+partition table at 0x8000. It measured 192 bytes too many at the default log
+level; the P4 defaults lower it to WARN rather than move the table, because NVS
+has to stay at 0x9000 for provisioning.
+
+**The backlight is a PWM pin** (GPIO26). This BSP's brightness init leaves it at
+duty 0 — a black screen with the firmware running — where the AMOLED BSPs turn
+the panel on at 100%. `main.c` sets 100% explicitly for all three.

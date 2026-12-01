@@ -367,6 +367,7 @@ final class Bridge: ObservableObject {
             let (raw, _) = try await URLSession.shared.data(for: req)
             data = try JSONDecoder().decode(AppState.self, from: raw)
             pollError = nil
+            if data?.board_dash == true { CalendarFeed.shared.start() }
             await maybeFetchLimits(done: data?.tasks_done,
                                    expired: data?.limits.contains { $0.expired } ?? false)
         } catch {

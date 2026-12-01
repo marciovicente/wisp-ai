@@ -106,6 +106,9 @@ struct AppState: Decodable {
     /// panel would go blank over an incidental number.
     let board_bat: Int?        // -1 = the board never reported a charge
     let board_bat_chg: Bool?
+    /// A single-screen board (the P4) polled for its extras in the last
+    /// minute. Turns on what only that board shows, like the calendar feed.
+    let board_dash: Bool?
     /// How many tasks have finished since the bridge came up. Not for display:
     /// it is the trigger that tells the app when to ask for the limits.
     let tasks_done: Int?

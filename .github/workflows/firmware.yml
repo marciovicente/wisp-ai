@@ -39,7 +39,12 @@ jobs:
           esp_idf_version: v5.5
           target: esp32s3
           path: firmware
-          command: pip install pypng lz4 && idf.py build
+          # IDF_COMPONENT_CHECK_NEW_VERSION=0: the component manager's "are there
+          # newer versions?" pass solves against the registry BEFORE Kconfig
+          # exists, and a newer release with a $CONFIG{LV_USE_FREETYPE} rule
+          # makes it die with MissingKconfigError (red since 2026-10-22). The
+          # check only informs — the build uses dependencies.lock either way.
+          command: pip install pypng lz4 && IDF_COMPONENT_CHECK_NEW_VERSION=0 idf.py build
 
       - name: package
         run: |
